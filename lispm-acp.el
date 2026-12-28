@@ -588,19 +588,23 @@ Attach the process to BUFFER with optional ENVIRONMENT and return a
          (process-environment (if environment
                                   (append environment process-environment)
                                 process-environment))
-         (proc (make-process
-                :name (format "lispm-acp:%s" program)
-                :buffer buffer
-                :command (cons program args)
-                :connection-type 'pipe
-                :coding 'utf-8-unix
-                :noquery t
-                :stderr stderr
-                :filter (lambda (_proc chunk)
-                          (lispm-acp-receive-chunk client chunk))
-                :sentinel (lambda (p event)
-                            (unless (process-live-p p)
-                              (lispm-acp-handle-transport-exit client event))))))
+         (proc (condition-case err
+                   (make-process
+                    :name (format "lispm-acp:%s" program)
+                    :buffer buffer
+                    :command (cons program args)
+                    :connection-type 'pipe
+                    :coding 'utf-8-unix
+                    :noquery t
+                    :stderr stderr
+                    :filter (lambda (_proc chunk)
+                              (lispm-acp-receive-chunk client chunk))
+                    :sentinel (lambda (p event)
+                                (unless (process-live-p p)
+                                  (lispm-acp-handle-transport-exit client event))))
+                 (error
+                  (when (buffer-live-p stderr) (kill-buffer stderr))
+                  (signal (car err) (cdr err))))))
     (setf (lispm-acp-client-stderr-buffer client) stderr
           (lispm-acp-client-process client) proc)
     (lispm-acp-transport-make
@@ -646,10 +650,14 @@ ON-EXIT register optional lifecycle callbacks."
                   :on-state-change on-state-change
                   :on-exit on-exit))
          (resolved-transport
-          (cond
-           ((functionp transport) (funcall transport client))
-           ((lispm-acp-transport-p transport) transport)
-           (t (lispm-acp--make-stdio-transport client program args dir buffer environment)))))
+          (condition-case err
+              (cond
+               ((functionp transport) (funcall transport client))
+               ((lispm-acp-transport-p transport) transport)
+               (t (lispm-acp--make-stdio-transport client program args dir buffer environment)))
+            (error
+             (lispm-acp--cleanup-buffers client)
+             (signal (car err) (cdr err))))))
     (setf (lispm-acp-client-transport client) resolved-transport
           (lispm-acp-client-process client)
           (or (lispm-acp-client-process client)

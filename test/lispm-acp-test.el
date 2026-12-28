@@ -91,7 +91,8 @@
 (ert-deftest lispm-acp-test-store-persists-across-reload ()
   "Session store persists records atomically and survives full cache reset."
   (let* ((dir (make-temp-file "lispm-acp-store-" t))
-         (lispm-acp-store-file (expand-file-name "sessions.eld" dir)))
+         ;; Nested non-existent parent directory exercises make-directory before make-temp-file.
+         (lispm-acp-store-file (expand-file-name "nested/sub/sessions.eld" dir)))
     (unwind-protect
         (progn
           (lispm-acp-store-clear)
@@ -108,6 +109,44 @@
           (should (null (lispm-acp-store-sessions 'gemini-acp))))
       (lispm-acp-store-clear)
       (delete-directory dir t))))
+
+(ert-deftest lispm-acp-test-terminal-utf8-truncation-and-release-waiters ()
+  "Terminal truncation preserves UTF-8 boundaries and release settles waiters."
+  (let* ((text "你好世界")
+         (res (lispm-acp-terminal--truncate-output text 5)))
+    (should (cdr res))
+    ;; Last 5 bytes of 12-byte UTF-8 string split inside a 3-byte char;
+    ;; skipping continuation bytes yields the intact trailing character "界".
+    (should (equal (car res) "界")))
+  ;; Release settles any pending wait_for_exit callback and explicit :args nil runs directly.
+  (let* ((dir (make-temp-file "lispm-acp-term-" t))
+         (mgr (lispm-acp-terminal-manager-create dir))
+         (tid nil)
+         (wait-err nil))
+    (unwind-protect
+        (progn
+          (lispm-acp-terminal-handle
+           mgr "terminal/create" (list :command "sleep" :args '("30"))
+           (lambda (r &optional _e) (setq tid (alist-get 'terminalId r))))
+          (should (stringp tid))
+          (lispm-acp-terminal-handle
+           mgr "terminal/wait_for_exit" (list :terminalId tid)
+           (lambda (_r &optional err) (setq wait-err err)))
+          (lispm-acp-terminal-handle
+           mgr "terminal/release" (list :terminalId tid)
+           (lambda (_r &optional _e) nil))
+          (should wait-err)
+          (should (string-match-p "released" (alist-get 'message wait-err))))
+      (lispm-acp-terminal-cleanup mgr)
+      (delete-directory dir t))))
+
+(ert-deftest lispm-acp-test-start-failure-cleans-internal-buffers ()
+  "Failed lispm-acp-start cleans up internal frame and stderr buffers."
+  (let ((before (length (buffer-list))))
+    (should-error
+     (lispm-acp-start "definitely-nonexistent-acp-binary-xyz"
+                      :directory temporary-file-directory))
+    (should (= (length (buffer-list)) before))))
 
 ;;;; Standalone client + terminal + auth + mode/model + session/list tests
 
@@ -336,6 +375,44 @@
             (let ((info (json-parse-string reply :object-type 'plist :array-type 'list)))
               (should (member "emacs" (plist-get info :names)))
               (should (string-prefix-p "http://127.0.0.1:" (car (plist-get info :urls))))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (lispm-acp-store-clear)
+        (delete-directory dir t))))
+
+  (ert-deftest lispm-acp-test-agents-cleanup-fails-queued-callbacks-and-start-errors ()
+    "Killing a busy buffer settles queued callbacks, and failed start leaks no resources."
+    (let* ((dir (make-temp-file "lispm-acp-clean-" t))
+           (lispm-acp-store-file (expand-file-name "sessions.eld" dir))
+           (lispm-agents-defined (copy-sequence lispm-agents-defined))
+           (queued-reply nil)
+           buf)
+      (unwind-protect
+          (progn
+            ;; Failed start cleans up buffer and MCP server.
+            (lispm-acp-agents-define 'test-acp-bad
+                                     :name "Bad ACP"
+                                     :program "definitely-nonexistent-acp-binary-xyz"
+                                     :mcp t)
+            (let ((before-bufs (length (buffer-list)))
+                  (before-terms (length (lispm-agents-context-terminals))))
+              (should-error (lispm-acp-agents-start 'test-acp-bad dir))
+              (should (= (length (buffer-list)) before-bufs))
+              (should (= (length (lispm-agents-context-terminals)) before-terms)))
+            ;; Killing buffer settles queued answer callbacks instead of hanging.
+            (lispm-acp-agents-define 'test-acp-q
+                                     :name "Queued ACP"
+                                     :program "python3"
+                                     :args (list lispm-acp-test--server)
+                                     :mcp nil)
+            (setq buf (lispm-acp-agents-start 'test-acp-q dir))
+            (should (lispm-acp-test--wait (lambda () (lispm-acp-agents-ready-p buf))))
+            (lispm-acp-agents-answer buf "HANG" #'ignore)
+            (lispm-acp-agents-answer buf "queued-after-hang"
+                                     (lambda (r) (setq queued-reply r)))
+            (kill-buffer buf)
+            (setq buf nil)
+            (should (stringp queued-reply))
+            (should (string-match-p "killed" queued-reply)))
         (when (buffer-live-p buf) (kill-buffer buf))
         (lispm-acp-store-clear)
         (delete-directory dir t)))))

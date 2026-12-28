@@ -92,28 +92,28 @@ When FORCE is non-nil, reload even if the same file was already loaded."
 (defun lispm-acp-store-save ()
   "Atomically write all in-memory ACP session records to `lispm-acp-store-file'."
   (when (stringp lispm-acp-store-file)
-    (let* ((dir (file-name-directory lispm-acp-store-file))
-           (tmp (make-temp-file (expand-file-name ".lispm-acp-sessions-" dir)))
-           (records nil)
-           (coding-system-for-write 'utf-8-unix))
-      (maphash (lambda (_k rec) (push (copy-sequence rec) records))
-               lispm-acp-store--records)
-      (setq records (sort records
-                          (lambda (a b)
-                            (> (or (plist-get a :time) 0)
-                               (or (plist-get b :time) 0)))))
+    (let ((dir (file-name-directory lispm-acp-store-file))
+          (records nil)
+          (coding-system-for-write 'utf-8-unix))
       (make-directory dir t)
-      (unwind-protect
-          (progn
-            (with-temp-file tmp
-              (let ((print-length nil)
-                    (print-level nil))
-                (prin1 records (current-buffer))
-                (insert "\n")))
-            (rename-file tmp lispm-acp-store-file t)
-            (setq lispm-acp-store--loaded-file lispm-acp-store-file))
-        (when (file-exists-p tmp)
-          (delete-file tmp))))))
+      (let ((tmp (make-temp-file (expand-file-name ".lispm-acp-sessions-" dir))))
+        (maphash (lambda (_k rec) (push (copy-sequence rec) records))
+                 lispm-acp-store--records)
+        (setq records (sort records
+                            (lambda (a b)
+                              (> (or (plist-get a :time) 0)
+                                 (or (plist-get b :time) 0)))))
+        (unwind-protect
+            (progn
+              (with-temp-file tmp
+                (let ((print-length nil)
+                      (print-level nil))
+                  (prin1 records (current-buffer))
+                  (insert "\n")))
+              (rename-file tmp lispm-acp-store-file t)
+              (setq lispm-acp-store--loaded-file lispm-acp-store-file))
+          (when (file-exists-p tmp)
+            (delete-file tmp)))))))
 
 ;;;; Public store operations
 

@@ -600,6 +600,15 @@ non-nil, call it with the agent's final reply text once the turn ends."
 
 ;;;; Session lifecycle
 
+(defun lispm-acp-agents--fail-queue (sess reason)
+  "Drain SESS's queued prompts and notify each callback with REASON."
+  (let ((queued (lispm-acp-agents-session-queue sess)))
+    (setf (lispm-acp-agents-session-queue sess) nil)
+    (dolist (item queued)
+      (when-let* ((cb (plist-get item :callback)))
+        (with-demoted-errors "lispm-acp-agents queued callback: %S"
+          (funcall cb reason))))))
+
 (defun lispm-acp-agents--cleanup-buffer ()
   "Stop the ACP client, terminals, timers, jobs, and context servers on kill."
   (let ((buf (current-buffer)))
@@ -609,6 +618,7 @@ non-nil, call it with the agent's final reply text once the turn ends."
         (setf (lispm-acp-agents-session-render-timer sess) nil))
       (setf (lispm-acp-agents-session-pending-permissions sess) nil)
       (lispm-acp-agents--finish-active-job sess)
+      (lispm-acp-agents--fail-queue sess "ACP session buffer killed")
       (lispm-acp-terminal-cleanup (lispm-acp-agents-session-terminal-manager sess))
       (setq lispm-acp-agents--session nil)
       (lispm-acp-stop (lispm-acp-agents-session-client sess)))
@@ -621,6 +631,8 @@ non-nil, call it with the agent's final reply text once the turn ends."
       (lispm-acp-agents--flush-render buffer)
       (setf (lispm-acp-agents-session-pending-permissions sess) nil)
       (lispm-acp-agents--finish-active-job sess)
+      (lispm-acp-agents--fail-queue
+       sess (format "ACP process exited: %s" (string-trim event)))
       (lispm-acp-terminal-cleanup (lispm-acp-agents-session-terminal-manager sess)))
     (lispm-acp-agents--append-line
      buffer (format "\n[ACP process exited: %s]" (string-trim event)) 'warning t)
@@ -695,7 +707,7 @@ Operates on BUFFER with MCP-SPECS, STARTED timestamp, and RESUME-SESSION-ID."
 When RESUME-SESSION-ID is non-nil, call `session/load' instead of
 `session/new'.  Optional TRANSPORT overrides the agent's default transport."
   (let* ((config (or (gethash agent lispm-acp-agents--configs)
-                     (error "Unknown ACP agent: %s" agent)))
+                     (signal 'lispm-acp-error (list (format "Unknown ACP agent: %s" agent)))))
          (dir (file-name-as-directory (expand-file-name directory)))
          (use-mcp (if (plist-member config :mcp) (plist-get config :mcp) t))
          (use-fs (if (plist-member config :fs) (plist-get config :fs) t))
@@ -708,58 +720,72 @@ When RESUME-SESSION-ID is non-nil, call `session/load' instead of
          (term-mgr (when use-term
                      (lispm-acp-terminal-manager-create
                       dir #'lispm-agents-context-visible-p)))
-         (mcp-server (when use-mcp
-                       (lispm-agents-mcp-start
-                        (format "lispm-acp-mcp:%s" agent)
-                        #'lispm-acp-agents-mcp--make dir)))
-         (mcp-specs (when mcp-server
-                      (list (lispm-acp-mcp-server-spec
-                             "emacs"
-                             (lispm-acp-agents--mcp-url mcp-server)
-                             (lispm-agents-mcp-token mcp-server)))))
-         (env (when mcp-server
-                (list (lispm-agents-mcp-bypass-proxy "NO_PROXY")
-                      (lispm-agents-mcp-bypass-proxy "no_proxy"))))
-         (client (lispm-acp-start
-                  (plist-get config :program)
-                  :args (plist-get config :args)
-                  :directory dir
-                  :buffer buffer
-                  :environment env
-                  :transport (or transport (plist-get config :transport))
-                  :notification-adapter (plist-get config :notification-adapter)
-                  :on-update (lambda (c ev) (lispm-acp-agents--handle-update buffer c ev))
-                  :on-permission (lambda (c p r)
-                                   (lispm-acp-agents--handle-permission buffer c p r))
-                  :on-fs-read (when use-fs
-                                (lambda (c p) (lispm-acp-agents--handle-fs-read dir c p)))
-                  :on-fs-write (when use-fs
-                                 (lambda (c p) (lispm-acp-agents--handle-fs-write dir c p)))
-                  :on-terminal (when term-mgr
-                                 (lambda (_c method params respond)
-                                   (lispm-acp-terminal-handle term-mgr method params respond)))
-                  :on-state-change (lambda (_c _old _new)
-                                     (when (buffer-live-p buffer)
-                                       (lispm-emit-change buffer '(status))))
-                  :on-exit (lambda (c ev) (lispm-acp-agents--on-exit buffer c ev))))
-         (sess (lispm-acp-agents-session--make
-                :agent agent :config config :directory dir
-                :client client :terminal-manager term-mgr :mcp-server mcp-server)))
-    (with-current-buffer buffer
-      (lispm-acp-agents-mode)
-      (setq default-directory dir
-            lispm-agents-buffer-agent agent
-            lispm-agents-buffer-session-id resume-session-id
-            lispm-agents-buffer-launched started
-            lispm-acp-agents--session sess)
-      (add-hook 'kill-buffer-hook #'lispm-acp-agents--cleanup-buffer nil t)
-      (lispm-acp-agents--append-line
-       buffer (format "[%s · %s]" name (abbreviate-file-name dir)) 'bold t))
-    (lispm-agents-context-bind (or mcp-server (lispm-agents-context-presence-make))
-                               buffer)
-    (lispm-acp-agents--handshake buffer sess mcp-specs started resume-session-id)
-    (lispm-emit-change buffer '(agents))
-    buffer))
+         mcp-server client)
+    (condition-case err
+        (progn
+          (when use-mcp
+            (setq mcp-server
+                  (lispm-agents-mcp-start
+                   (format "lispm-acp-mcp:%s" agent)
+                   #'lispm-acp-agents-mcp--make dir))
+            (lispm-agents-context-bind mcp-server buffer))
+          (let* ((mcp-specs (when mcp-server
+                              (list (lispm-acp-mcp-server-spec
+                                     "emacs"
+                                     (lispm-acp-agents--mcp-url mcp-server)
+                                     (lispm-agents-mcp-token mcp-server)))))
+                 (env (when mcp-server
+                        (list (lispm-agents-mcp-bypass-proxy "NO_PROXY")
+                              (lispm-agents-mcp-bypass-proxy "no_proxy"))))
+                 (process-environment
+                  (lispm-agents-independent-environment process-environment)))
+            (setq client
+                  (lispm-acp-start
+                   (plist-get config :program)
+                   :args (plist-get config :args)
+                   :directory dir
+                   :buffer buffer
+                   :environment env
+                   :transport (or transport (plist-get config :transport))
+                   :notification-adapter (plist-get config :notification-adapter)
+                   :on-update (lambda (c ev) (lispm-acp-agents--handle-update buffer c ev))
+                   :on-permission (lambda (c p r)
+                                    (lispm-acp-agents--handle-permission buffer c p r))
+                   :on-fs-read (when use-fs
+                                 (lambda (c p) (lispm-acp-agents--handle-fs-read dir c p)))
+                   :on-fs-write (when use-fs
+                                  (lambda (c p) (lispm-acp-agents--handle-fs-write dir c p)))
+                   :on-terminal (when term-mgr
+                                  (lambda (_c method params respond)
+                                    (lispm-acp-terminal-handle term-mgr method params respond)))
+                   :on-state-change (lambda (_c _old _new)
+                                      (when (buffer-live-p buffer)
+                                        (lispm-emit-change buffer '(status))))
+                   :on-exit (lambda (c ev) (lispm-acp-agents--on-exit buffer c ev))))
+            (let ((sess (lispm-acp-agents-session--make
+                         :agent agent :config config :directory dir
+                         :client client :terminal-manager term-mgr :mcp-server mcp-server)))
+              (with-current-buffer buffer
+                (lispm-acp-agents-mode)
+                (setq default-directory dir
+                      lispm-agents-buffer-agent agent
+                      lispm-agents-buffer-session-id resume-session-id
+                      lispm-agents-buffer-launched started
+                      lispm-acp-agents--session sess)
+                (add-hook 'kill-buffer-hook #'lispm-acp-agents--cleanup-buffer nil t)
+                (lispm-acp-agents--append-line
+                 buffer (format "[%s · %s]" name (abbreviate-file-name dir)) 'bold t))
+              (unless mcp-server
+                (lispm-agents-context-bind (lispm-agents-context-presence-make) buffer))
+              (lispm-acp-agents--handshake buffer sess mcp-specs started resume-session-id)
+              (lispm-emit-change buffer '(agents))
+              buffer)))
+      (error
+       (when client (lispm-acp-stop client))
+       (when term-mgr (lispm-acp-terminal-cleanup term-mgr))
+       (lispm-agents-context-release buffer)
+       (when (buffer-live-p buffer) (kill-buffer buffer))
+       (signal (car err) (cdr err))))))
 
 ;;;; Agent registration API
 
