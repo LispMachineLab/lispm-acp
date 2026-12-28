@@ -39,6 +39,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
+(require 'lispm-acp)
 
 (defvar lispm-acp-terminal-default-byte-limit (* 512 1024)
   "Default maximum bytes retained per ACP client-hosted terminal.")
@@ -72,12 +73,19 @@
          (and (processp proc) (process-live-p proc)))))
 
 (defun lispm-acp-terminal--truncate-output (text limit)
-  "Keep at most the trailing LIMIT bytes of TEXT.
+  "Keep at most the trailing LIMIT bytes of TEXT on a UTF-8 boundary.
 Return a cons `(KEPT-TEXT . TRUNCATED-P)'."
   (if (and (integerp limit) (> limit 0) (> (string-bytes text) limit))
       (let* ((raw (encode-coding-string text 'utf-8))
-             (sliced (substring raw (- (length raw) limit))))
-        (cons (decode-coding-string sliced 'utf-8) t))
+             (sliced (substring raw (- (length raw) limit)))
+             (len (length sliced))
+             (idx 0))
+        ;; Skip any leading UTF-8 continuation bytes (0x80..0xBF).
+        (while (and (< idx len)
+                    (<= #x80 (aref sliced idx))
+                    (<= (aref sliced idx) #xbf))
+          (setq idx (1+ idx)))
+        (cons (decode-coding-string (if (> idx 0) (substring sliced idx) sliced) 'utf-8) t))
     (cons text nil)))
 
 (defun lispm-acp-terminal--exit-status-alist (entry)
@@ -112,9 +120,11 @@ Return a cons `(KEPT-TEXT . TRUNCATED-P)'."
                         (file-in-directory-p (file-truename target)
                                              (file-truename root))))))
     (unless allowed
-      (error "Terminal cwd is outside session directory: %s" raw-cwd))
+      (signal 'lispm-acp-protocol-error
+              (list (format "Terminal cwd is outside session directory: %s" raw-cwd))))
     (unless (file-directory-p target)
-      (error "Terminal cwd does not exist: %s" target))
+      (signal 'lispm-acp-protocol-error
+              (list (format "Terminal cwd does not exist: %s" target))))
     target))
 
 ;;;; Subprocess effects
@@ -144,9 +154,19 @@ Return a cons `(KEPT-TEXT . TRUNCATED-P)'."
         (with-demoted-errors "lispm-acp terminal waiter: %S"
           (funcall respond payload))))))
 
+(defun lispm-acp-terminal--fail-waiters (entry reason)
+  "Reject any pending `wait_for_exit' waiters on ENTRY with REASON."
+  (when-let* ((waiters (nreverse (lispm-acp-terminal-entry-waiters entry))))
+    (setf (lispm-acp-terminal-entry-waiters entry) nil)
+    (let ((err `((code . -32000) (message . ,reason))))
+      (dolist (respond waiters)
+        (with-demoted-errors "lispm-acp terminal waiter error: %S"
+          (funcall respond nil err))))))
+
 (defun lispm-acp-terminal--create (manager params)
   "Create a new scoped terminal in MANAGER from ACP PARAMS."
   (let* ((command (plist-get params :command))
+         (has-args (plist-member params :args))
          (args (plist-get params :args))
          (cwd (lispm-acp-terminal--resolve-cwd manager (plist-get params :cwd)))
          (env-overrides (lispm-acp-terminal--env-overrides (plist-get params :env)))
@@ -155,14 +175,14 @@ Return a cons `(KEPT-TEXT . TRUNCATED-P)'."
          (id (format "term-%d" (lispm-acp-terminal-manager-next-id manager)))
          (entry (lispm-acp-terminal-entry--make :id id :byte-limit limit)))
     (unless (and (stringp command) (not (string-blank-p command)))
-      (error "Missing command in terminal/create"))
+      (signal 'lispm-acp-protocol-error (list "Missing command in terminal/create")))
     (setf (lispm-acp-terminal-manager-next-id manager)
           (1+ (lispm-acp-terminal-manager-next-id manager)))
     (let* ((default-directory cwd)
            (process-environment (if env-overrides
                                     (append env-overrides process-environment)
                                   process-environment))
-           (argv (if args
+           (argv (if has-args
                      (cons command (mapcar (lambda (a) (format "%s" a)) args))
                    (list shell-file-name shell-command-switch command)))
            (proc (make-process
@@ -226,6 +246,7 @@ RESPOND accepts `(RESULT &optional ERROR-ALIST)'."
     ("terminal/release"
      (let* ((entry (lispm-acp-terminal--lookup manager params))
             (id (lispm-acp-terminal-entry-id entry)))
+       (lispm-acp-terminal--fail-waiters entry "Terminal released")
        (when (lispm-acp-terminal-entry-live-p entry)
          (delete-process (lispm-acp-terminal-entry-process entry)))
        (remhash id (lispm-acp-terminal-manager-entries manager))
@@ -240,6 +261,7 @@ RESPOND accepts `(RESULT &optional ERROR-ALIST)'."
   (when (lispm-acp-terminal-manager-p manager)
     (let ((entries (lispm-acp-terminal-manager-entries manager)))
       (maphash (lambda (_id entry)
+                 (lispm-acp-terminal--fail-waiters entry "ACP session closed")
                  (when (lispm-acp-terminal-entry-live-p entry)
                    (delete-process (lispm-acp-terminal-entry-process entry))))
                entries)
