@@ -356,6 +356,11 @@
 (when (and (locate-library "lispm-agents")
            (require 'lispm-acp-agents nil t)
            (require 'lispm-agents-bridge nil t))
+  (ert-deftest lispm-acp-test-agents-auto-registers-defaults-on-load ()
+    "Loading `lispm-acp-agents' registers built-in presets for App Store zero-config."
+    (should (assq 'codex-acp lispm-agents-defined))
+    (should (assq 'gemini-acp lispm-agents-defined))
+    (should (assq 'opencode-acp lispm-agents-defined)))
   (ert-deftest lispm-acp-test-agents-e2e-stream-mcp-store-and-bridge ()
     "lispm-acp-agents integrates MCP, persistent store, permissions, and bridge."
     (let* ((dir (make-temp-file "lispm-acp-agents-" t))

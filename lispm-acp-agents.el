@@ -83,6 +83,12 @@ When nil or non-positive, chunks are inserted immediately.")
 (defvar lispm-acp-agents-prompt-timeout nil
   "Optional timeout in seconds for ACP `session/prompt' requests.")
 
+(defcustom lispm-acp-agents-register-defaults-on-load t
+  "When non-nil, register built-in ACP harness presets when loaded.
+Each preset remains hidden until its binary is found on variable `exec-path'."
+  :type 'boolean
+  :group 'lispm-acp-ui)
+
 (defvar lispm-acp-agents--configs (make-hash-table :test #'eq)
   "Registered ACP agent configurations keyed by agent symbol.")
 
@@ -835,6 +841,9 @@ is present on variable `exec-path'."
            lispm-acp-agents--configs)
   (clrhash lispm-acp-agents--configs)
   nil)
+
+(when lispm-acp-agents-register-defaults-on-load
+  (lispm-acp-agents-register-defaults))
 
 (provide 'lispm-acp-agents)
 ;;; lispm-acp-agents.el ends here
