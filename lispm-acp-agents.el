@@ -465,10 +465,6 @@ non-nil, call it with the agent's final reply text once the turn ends."
 (define-derived-mode lispm-acp-agents-mode lispm-acp-ui-mode "LispM-ACP"
   "Major mode for interacting with an ACP coding agent inside Emacs.")
 
-(defvar lispm-desktop-conversation-modes)
-(with-eval-after-load 'lispm-desktop-interface
-  (add-to-list 'lispm-desktop-conversation-modes 'lispm-acp-ui-mode))
-
 (defun lispm-acp-agents-prompt-interactive (text)
   "Prompt the user for TEXT and deliver it to the current ACP buffer."
   (interactive "sPrompt: ")
