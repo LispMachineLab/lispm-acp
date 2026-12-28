@@ -1,4 +1,4 @@
-;;; lispm-acp-ui.el --- Mac OS 9 Platinum chat UI for ACP using lispm-ui -*- lexical-binding: t; -*-
+;;; lispm-acp-ui.el --- Mac OS 9 chat UI for ACP using lispm-ui -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Ryan.K
 
@@ -26,16 +26,16 @@
 
 ;;; Commentary:
 
-;; Mac OS 9 Platinum chat interface for ACP sessions built directly on
+;; Mac OS 9 chat interface for ACP sessions built directly on
 ;; `lispm-ui' controls (`lispm-ui-controls', `lispm-ui-controls-extra',
 ;; `lispm-ui-feedback', and `lispm-ui-palette'):
 ;;
-;;   - Top Platinum toolbar with status badge, Mode / Model pop-up menus,
+;;   - Bottom control bar with status badge, Mode / Model pop-up menus,
 ;;     and Interrupt / Clear bevel buttons;
 ;;   - Engraved Mac OS 9 group boxes (`lispm-ui-group-edge') for
 ;;     collapsible Thinking blocks, Tool calls, Plans, and Permission
-;;     dialogs with clickable Platinum push buttons (`Allow once' ringed
-;;     as default, `Reject');
+;;     dialogs with clickable push buttons (`Allow once' ringed as
+;;     default, `Reject');
 ;;   - Editable multi-line bottom composer with clickable `Send' default
 ;;     push button, `/' slash-command menu, and `M-p' / `M-n' history.
 ;;
@@ -66,7 +66,7 @@
 ;;;; Customization & faces
 
 (defgroup lispm-acp-ui nil
-  "Mac OS 9 Platinum chat UI for ACP agent sessions."
+  "Mac OS 9 chat UI for ACP agent sessions."
   :group 'tools
   :prefix "lispm-acp-ui-")
 
@@ -201,10 +201,10 @@
        (fboundp 'lispm-ui-insert-push-button)
        (fboundp 'lispm-ui-group-edge)))
 
-;;;; Pure formatting, Platinum geometry & Markdown
+;;;; Pure formatting, layout geometry & Markdown
 
 (defun lispm-acp-ui--pixel-width ()
-  "Return target pixel width for Platinum group boxes in the current window."
+  "Return target pixel width for group boxes in the current window."
   (let* ((win (get-buffer-window (current-buffer) t))
          (px (if (and win (display-graphic-p))
                  (- (window-body-width win t) 32)
@@ -290,10 +290,10 @@
         (push (lispm-acp-ui--render-inline line) out))))
     (string-join (nreverse out) "\n")))
 
-;;;; Platinum bottom control bar (Codex layout, uses lispm-ui directly)
+;;;; Bottom control bar (Codex layout, uses lispm-ui directly)
 
 (defun lispm-acp-ui--insert-bottom-controls (st)
-  "Insert the Codex-style Mac OS 9 Platinum control bar for ST below composer."
+  "Insert the Codex-style Mac OS 9 control bar for ST below composer."
   (let* ((mode-id (or (lispm-acp-ui-state-mode-id st) "default"))
          (model-id (or (lispm-acp-ui-state-model-id st) "default"))
          (status-badge (cond
@@ -352,7 +352,7 @@
     (insert "\n")))
 
 (defun lispm-acp-ui--insert-collapsible (key title badge body face expanded-p)
-  "Insert a Platinum group-boxed collapsible item with KEY, TITLE, and BADGE.
+  "Insert a group-boxed collapsible item with KEY, TITLE, and BADGE.
 BODY is styled with FACE and shown in full when EXPANDED-P is non-nil."
   (let* ((start (point))
          (trimmed (string-trim (or body "")))
@@ -433,7 +433,7 @@ BODY is styled with FACE and shown in full when EXPANDED-P is non-nil."
          (insert "  " (propertize (or (plist-get item :text) "") 'face face)))))))
 
 (defun lispm-acp-ui--insert-status (st)
-  "Insert the working spinner and inline Platinum permission dialog for ST."
+  "Insert the working spinner and inline permission dialog for ST."
   (when-let* ((since (lispm-acp-ui-state-busy-since st)))
     (let* ((secs (max 0 (floor (- (float-time) since))))
            (label (format "Working… (%ds · C-c C-c to interrupt)" secs))
@@ -576,7 +576,7 @@ the active slash-menu selection to the first item."
 ;;;; Coalesced redraw & spinner
 
 (defun lispm-acp-ui-redraw (buffer)
-  "Redraw the transcript above and Platinum control bar below composer in BUFFER."
+  "Redraw the transcript above and control bar below composer in BUFFER."
   (when (lispm-acp-ui-buffer-p buffer)
     (with-current-buffer buffer
       (let ((st lispm-acp-ui--state))
@@ -877,7 +877,7 @@ the active slash-menu selection to the first item."
   "4" #'lispm-acp-ui-digit-choice)
 
 (define-derived-mode lispm-acp-ui-mode text-mode "LispM-ACP"
-  "Major mode for interacting with an ACP coding agent in Mac OS 9 Platinum UI."
+  "Major mode for interacting with an ACP coding agent in Mac OS 9 UI."
   (setq-local truncate-lines nil)
   (setq-local word-wrap t)
   (setq-local display-line-numbers nil)
@@ -891,9 +891,9 @@ the active slash-menu selection to the first item."
                                     available-modes available-models
                                     on-submit on-cancel on-permission
                                     on-set-mode on-set-model)
-  "Initialize BUFFER with the Mac OS 9 Platinum ACP chat UI and return BUFFER.
+  "Initialize BUFFER with the Mac OS 9 ACP chat UI and return BUFFER.
 TITLE, DIRECTORY, MODE-ID, MODEL-ID, AVAILABLE-MODES, and AVAILABLE-MODELS
-populate the Platinum toolbar.  ON-SUBMIT, ON-CANCEL, ON-PERMISSION,
+populate the control bar.  ON-SUBMIT, ON-CANCEL, ON-PERMISSION,
 ON-SET-MODE, and ON-SET-MODEL wire interactive actions."
   (with-current-buffer buffer
     (unless (derived-mode-p 'lispm-acp-ui-mode)
