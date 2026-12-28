@@ -1,0 +1,344 @@
+;;; lispm-acp-test.el --- Tests for lispm-acp protocol, terminal, store, and agents -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Ryan.K
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;;; Commentary:
+
+;; Standalone unit and end-to-end ERT tests for `lispm-acp',
+;; `lispm-acp-terminal', `lispm-acp-adapters', `lispm-acp-store', and
+;; (when `lispm-agent' is on `load-path') `lispm-acp-agents'.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'lispm-acp)
+(require 'lispm-acp-terminal)
+(require 'lispm-acp-adapters)
+(require 'lispm-acp-store)
+
+(defconst lispm-acp-test--server
+  (expand-file-name "fake_acp_server.py"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "Path to the deterministic Python fake ACP server.")
+
+(defun lispm-acp-test--wait (pred &optional timeout)
+  "Poll process output until PRED returns non-nil or TIMEOUT seconds pass."
+  (let ((deadline (+ (float-time) (or timeout 5.0))))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (funcall pred)))
+
+;;;; Pure protocol, framing, and adapter tests
+
+(ert-deftest lispm-acp-test-extract-frames-handles-partial-and-crlf ()
+  "NDJSON framing handles arbitrary chunk boundaries, CRLF, and blank lines."
+  (pcase-let* ((`(,f1 . ,r1) (lispm-acp-extract-frames "" "{\"a\":1}\r\n\n{\"b\":"))
+               (`(,f2 . ,r2) (lispm-acp-extract-frames r1 "2}\n{\"c\":3}\n")))
+    (should (equal f1 '("{\"a\":1}")))
+    (should (equal r1 "{\"b\":"))
+    (should (equal f2 '("{\"b\":2}" "{\"c\":3}")))
+    (should (equal r2 ""))))
+
+(ert-deftest lispm-acp-test-parse-update-normalizes-events ()
+  "ACP session/update payloads normalize into structured event plists."
+  (let ((msg (lispm-acp-parse-update
+              '(:sessionId "s1"
+                :update (:sessionUpdate "agent_message_chunk"
+                         :content (:type "text" :text "hello")))))
+        (mode (lispm-acp-parse-update
+               '(:sessionId "s1"
+                 :update (:sessionUpdate "current_mode_update"
+                          :currentModeId "architect")))))
+    (should (eq (plist-get msg :kind) 'agent_message_chunk))
+    (should (equal (plist-get msg :text) "hello"))
+    (should (eq (plist-get mode :kind) 'current_mode_update))
+    (should (equal (plist-get mode :mode-id) "architect"))))
+
+(ert-deftest lispm-acp-test-adapter-normalizes-raw-output-non-destructively ()
+  "Vendor rawOutput normalizer converts stdout/stderr without mutating input."
+  (let* ((orig (list :sessionId "s1"
+                     :update (list :sessionUpdate "tool_call_update"
+                                   :toolCallId "tc-1"
+                                   :status "completed"
+                                   :rawOutput (list :stdout "ok" :stderr "warn" :exitCode 1))))
+         (norm (lispm-acp-adapters-normalize-raw-output orig))
+         (ev (lispm-acp-parse-update norm)))
+    (should-not (plist-get (plist-get orig :update) :content))
+    (should (equal (plist-get ev :text) "ok\n[stderr]\nwarn\n[exit 1]"))
+    (should (lispm-acp-adapters-get 'gemini-acp))
+    (should (lispm-acp-adapters-get 'opencode-acp))))
+
+(ert-deftest lispm-acp-test-permission-option-selection ()
+  "Permission option picker selects allow_once/reject_once accurately."
+  (let ((opts '((:optionId "opt-a" :kind "allow_once")
+                (:optionId "opt-r" :kind "reject_once"))))
+    (should (equal (lispm-acp-permission-option-id opts t) "opt-a"))
+    (should (equal (lispm-acp-permission-option-id opts nil) "opt-r"))))
+
+(ert-deftest lispm-acp-test-mcp-server-spec ()
+  "HTTP MCP server spec encodes URL and Bearer Authorization header."
+  (let* ((spec (lispm-acp-mcp-server-spec "emacs" "http://127.0.0.1:9999/mcp" "tok-1"))
+         (parsed (json-parse-string (json-serialize spec)
+                                    :object-type 'plist :array-type 'list)))
+    (should (equal (plist-get parsed :type) "http"))
+    (should (equal (plist-get parsed :name) "emacs"))
+    (should (equal (plist-get (car (plist-get parsed :headers)) :value) "Bearer tok-1"))))
+
+;;;; Persistent session store tests
+
+(ert-deftest lispm-acp-test-store-persists-across-reload ()
+  "Session store persists records atomically and survives full cache reset."
+  (let* ((dir (make-temp-file "lispm-acp-store-" t))
+         (lispm-acp-store-file (expand-file-name "sessions.eld" dir)))
+    (unwind-protect
+        (progn
+          (lispm-acp-store-clear)
+          (lispm-acp-store-upsert 'gemini-acp "s-1" dir "Initial title" 100.0 100.0)
+          (lispm-acp-store-rename 'gemini-acp "s-1" "Custom title")
+          (lispm-acp-store-upsert 'gemini-acp "s-1" dir "Ignored overwrite" 100.0 200.0)
+          (lispm-acp-store-clear)
+          (let ((sessions (lispm-acp-store-sessions 'gemini-acp)))
+            (should (= (length sessions) 1))
+            (should (equal (plist-get (car sessions) :title) "Custom title"))
+            (should (= (plist-get (car sessions) :time) 200.0)))
+          (should (lispm-acp-store-delete 'gemini-acp "s-1"))
+          (lispm-acp-store-clear)
+          (should (null (lispm-acp-store-sessions 'gemini-acp))))
+      (lispm-acp-store-clear)
+      (delete-directory dir t))))
+
+;;;; Standalone client + terminal + auth + mode/model + session/list tests
+
+(ert-deftest lispm-acp-test-standalone-auth-mode-model-list-and-terminal ()
+  "Standalone client supports auth, session/list, set_mode/model, and terminal/*."
+  (let* ((dir (make-temp-file "lispm-acp-std-" t))
+         (outside (make-temp-file "lispm-acp-out-" t))
+         (term-mgr (lispm-acp-terminal-manager-create dir))
+         (traffic nil)
+         (updates nil)
+         (done nil)
+         (listed nil)
+         (client
+          (lispm-acp-start
+           "python3"
+           :args (list lispm-acp-test--server)
+           :directory dir
+           :notification-adapter #'lispm-acp-adapters-normalize-raw-output
+           :on-traffic (lambda (_c d _r) (push d traffic))
+           :on-terminal (lambda (_c m p r) (lispm-acp-terminal-handle term-mgr m p r))
+           :on-update (lambda (_c ev) (push ev updates)))))
+    (unwind-protect
+        (progn
+          (lispm-acp-initialize
+           client
+           (lambda (_init)
+             (lispm-acp-authenticate
+              client "api-key"
+              (lambda (_auth)
+                (lispm-acp-session-new
+                 client dir nil
+                 (lambda (_s) (setq done t)))))))
+          (should (lispm-acp-test--wait (lambda () done)))
+          (should (lispm-acp-supports-load-session-p client))
+          (should (lispm-acp-supports-session-list-p client))
+          (should (equal (lispm-acp-client-current-mode-id client) "code"))
+          (should (equal (lispm-acp-client-current-model-id client) "model-a"))
+          (should (memq 'send traffic))
+          (should (memq 'recv traffic))
+          ;; Verify authenticate & terminal capability reached server.
+          (let ((chunks nil)
+                (prompt-done nil))
+            (setf (lispm-acp-client-on-update client)
+                  (lambda (_c ev)
+                    (when (eq (plist-get ev :kind) 'agent_message_chunk)
+                      (push (plist-get ev :text) chunks))))
+            (lispm-acp-prompt client "AUTH_INFO" (lambda (_r) (setq prompt-done t)))
+            (should (lispm-acp-test--wait (lambda () prompt-done)))
+            (let ((info (json-parse-string (apply #'concat (nreverse chunks))
+                                           :object-type 'plist)))
+              (should (equal (plist-get info :auth) "api-key"))
+              (should (eq t (plist-get info :terminalCap)))))
+          ;; Switch mode & model.
+          (let ((mode-done nil)
+                (model-done nil))
+            (lispm-acp-session-set-mode client "architect" (lambda (_r) (setq mode-done t)))
+            (should (lispm-acp-test--wait (lambda () mode-done)))
+            (should (equal (lispm-acp-client-current-mode-id client) "architect"))
+            (lispm-acp-session-set-model client "model-b" (lambda (_r) (setq model-done t)))
+            (should (lispm-acp-test--wait (lambda () model-done)))
+            (should (equal (lispm-acp-client-current-model-id client) "model-b")))
+          ;; session/list returns created session.
+          (lispm-acp-session-list client dir nil (lambda (r) (setq listed r)))
+          (should (lispm-acp-test--wait (lambda () listed)))
+          (should (= (length (plist-get listed :sessions)) 1))
+          ;; Scoped terminal/create + wait_for_exit + output + release.
+          (let ((chunks nil)
+                (term-done nil))
+            (setf (lispm-acp-client-on-update client)
+                  (lambda (_c ev)
+                    (when (eq (plist-get ev :kind) 'agent_message_chunk)
+                      (push (plist-get ev :text) chunks))))
+            (lispm-acp-prompt client "TERM:echo hello-acp" (lambda (_r) (setq term-done t)))
+            (should (lispm-acp-test--wait (lambda () term-done)))
+            (should (equal (apply #'concat (nreverse chunks)) "term:0:hello-acp")))
+          ;; Scoped terminal rejects cwd outside session directory.
+          (let ((chunks nil)
+                (bad-done nil))
+            (setf (lispm-acp-client-on-update client)
+                  (lambda (_c ev)
+                    (when (eq (plist-get ev :kind) 'agent_message_chunk)
+                      (push (plist-get ev :text) chunks))))
+            (lispm-acp-prompt client (concat "TERM_BAD_CWD:" outside)
+                              (lambda (_r) (setq bad-done t)))
+            (should (lispm-acp-test--wait (lambda () bad-done)))
+            (should (string-prefix-p "term-err:" (apply #'concat (nreverse chunks)))))
+          ;; Vendor rawOutput quirk normalized via notification-adapter.
+          (let ((tool-text nil)
+                (raw-done nil))
+            (setf (lispm-acp-client-on-update client)
+                  (lambda (_c ev)
+                    (when (eq (plist-get ev :kind) 'tool_call_update)
+                      (setq tool-text (plist-get ev :text)))))
+            (lispm-acp-prompt client "RAW_OUTPUT_QUIRK" (lambda (_r) (setq raw-done t)))
+            (should (lispm-acp-test--wait (lambda () raw-done)))
+            (should (equal tool-text "vendor-stdout"))))
+      (lispm-acp-terminal-cleanup term-mgr)
+      (lispm-acp-stop client)
+      (delete-directory dir t)
+      (delete-directory outside t))))
+
+(ert-deftest lispm-acp-test-custom-transport-and-chunked-framing ()
+  "Custom lispm-acp-transport receives O(n) buffer-framed multi-chunk messages."
+  (let* ((sent nil)
+         (closed nil)
+         (live t)
+         (updates nil)
+         (done-res nil)
+         (client
+          (lispm-acp-start
+           "kernel-acp"
+           :directory temporary-file-directory
+           :transport (lispm-acp-transport-make
+                       :send-fn (lambda (payload) (push payload sent))
+                       :live-p-fn (lambda () live)
+                       :close-fn (lambda () (setq live nil closed t)))
+           :on-update (lambda (_c ev) (push ev updates)))))
+    (unwind-protect
+        (progn
+          (lispm-acp-initialize client (lambda (_r)
+                                         (lispm-acp-session-new
+                                          client temporary-file-directory nil
+                                          (lambda (_s)
+                                            (lispm-acp-prompt
+                                             client "hi"
+                                             (lambda (res) (setq done-res res)))))))
+          (let ((init-resp "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n"))
+            (dotimes (i (length init-resp))
+              (lispm-acp-receive-chunk client (substring init-resp i (1+ i)))))
+          (lispm-acp-receive-chunk
+           client "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"k-1\"}}\n")
+          (lispm-acp-receive-chunk
+           client
+           (concat "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
+                   "{\"sessionId\":\"k-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\","
+                   "\"content\":{\"type\":\"text\",\"text\":\"from-kernel\"}}}}\n"
+                   "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n"))
+          (should (equal (plist-get done-res :stopReason) "end_turn"))
+          (should (equal (plist-get (car updates) :text) "from-kernel"))
+          (should (= (length sent) 3)))
+      (lispm-acp-stop client))
+    (should closed)
+    (should-not (lispm-acp-live-p client))))
+
+;;;; Optional lispm-agent integration tests (run when lispm-agent is on load-path)
+
+(when (and (locate-library "lispm-agents")
+           (require 'lispm-acp-agents nil t)
+           (require 'lispm-agents-bridge nil t))
+  (ert-deftest lispm-acp-test-agents-e2e-stream-mcp-store-and-bridge ()
+    "lispm-acp-agents integrates MCP, persistent store, permissions, and bridge."
+    (let* ((dir (make-temp-file "lispm-acp-agents-" t))
+           (lispm-acp-store-file (expand-file-name "sessions.eld" dir))
+           (lispm-agents-defined (copy-sequence lispm-agents-defined))
+           (lispm-acp-agents-permission-function nil)
+           (replies nil)
+           buf)
+      (unwind-protect
+          (progn
+            (lispm-acp-store-clear)
+            (lispm-acp-agents-define 'test-acp-int
+                                     :name "Test ACP Int"
+                                     :program "python3"
+                                     :args (list lispm-acp-test--server)
+                                     :auth-method "api-key"
+                                     :mcp nil)
+            (setq buf (lispm-acp-agents-start 'test-acp-int dir))
+            (should-not (lispm-acp-agents-answer
+                         buf "first" (lambda (r) (push r replies))))
+            (should (lispm-acp-test--wait (lambda () (= (length replies) 1))))
+            (should (equal (car replies) "echo:first"))
+            ;; Persistent store recorded the session.
+            (should (= (length (lispm-acp-store-sessions 'test-acp-int)) 1))
+            ;; Async permission queues without blocking and reports blocked status.
+            (let ((perm-reply nil))
+              (lispm-acp-agents-answer buf "PERM:ls" (lambda (r) (setq perm-reply r)))
+              (should (lispm-acp-test--wait
+                       (lambda () (= (length (lispm-acp-agents-pending-permissions buf)) 1))))
+              (should (equal (lispm-agents-buffer-status buf)
+                             '(:state blocked :kind permission)))
+              (should (lispm-acp-agents-resolve-permission buf t))
+              (should (lispm-acp-test--wait (lambda () perm-reply)))
+              (should (equal perm-reply "perm:allow-once")))
+            ;; Bridge discovers ACP buffer as peer.
+            (let* ((peers (lispm-agents-bridge-peers))
+                   (peer (seq-find (lambda (p)
+                                     (equal (lispm-peer-kind p) "Test ACP Int"))
+                                   peers))
+                   (peer-reply nil))
+              (should peer)
+              (should (equal (funcall (lispm-peer-state peer)) "idle"))
+              (should (functionp (lispm-peer-answer peer)))
+              (funcall (lispm-peer-answer peer) "ping" (lambda (r) (setq peer-reply r)))
+              (should (lispm-acp-test--wait (lambda () peer-reply)))
+              (should (equal peer-reply "echo:ping")))
+            ;; lispm-job-cancel-owner cancels in-flight prompt.
+            (let ((cancel-reply nil))
+              (lispm-acp-agents-answer buf "SLOW_CANCEL" (lambda (r) (setq cancel-reply r)))
+              (should (lispm-acp-test--wait
+                       (lambda () (= (lispm-job-active-count buf 'acp-prompt) 1))))
+              (lispm-job-cancel-owner buf)
+              (should (lispm-acp-test--wait (lambda () cancel-reply)))
+              (should (equal cancel-reply "cancelled-ok"))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (lispm-acp-store-clear)
+        (delete-directory dir t))))
+
+  (ert-deftest lispm-acp-test-agents-e2e-mcp-injection ()
+    "lispm-acp-agents starts a per-session HTTP MCP server and passes it via session/new."
+    (let* ((dir (make-temp-file "lispm-acp-mcp-" t))
+           (lispm-acp-store-file (expand-file-name "sessions.eld" dir))
+           (lispm-agents-defined (copy-sequence lispm-agents-defined))
+           (reply nil)
+           buf)
+      (unwind-protect
+          (progn
+            (lispm-acp-store-clear)
+            (lispm-acp-agents-define 'test-acp-mcp
+                                     :name "Test ACP MCP"
+                                     :program "python3"
+                                     :args (list lispm-acp-test--server)
+                                     :mcp t)
+            (setq buf (lispm-acp-agents-start 'test-acp-mcp dir))
+            (lispm-acp-agents-answer buf "MCP_INFO" (lambda (r) (setq reply r)))
+            (should (lispm-acp-test--wait (lambda () reply)))
+            (let ((info (json-parse-string reply :object-type 'plist :array-type 'list)))
+              (should (member "emacs" (plist-get info :names)))
+              (should (string-prefix-p "http://127.0.0.1:" (car (plist-get info :urls))))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (lispm-acp-store-clear)
+        (delete-directory dir t)))))
+
+(provide 'lispm-acp-test)
+;;; lispm-acp-test.el ends here

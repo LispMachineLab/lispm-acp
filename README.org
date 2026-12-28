@@ -1,0 +1,62 @@
+#+TITLE: lispm-acp
+
+Standalone Emacs Lisp client, scoped terminal host, vendor adapter catalog,
+persistent session store, and =lispm-agent= backend for the Agent Client
+Protocol (ACP).
+
+* Architecture
+
+| Module | Dependencies | Responsibility |
+|--------+--------------+----------------|
+| =lispm-acp.el= | Emacs 29.1+ only | UI-agnostic ACP JSON-RPC 2.0 NDJSON client, pluggable transport, full lifecycle RPCs (=initialize=, =authenticate=, =session/new=, =session/load=, =session/list=, =session/set_mode=, =session/set_model=, =session/prompt=, =session/cancel=), traffic hook, and notification adapter hook |
+| =lispm-acp-terminal.el= | Emacs 29.1+ only | Directory-scoped client-hosted =terminal/*= subprocess manager (=create=, =output=, =wait_for_exit=, =kill=, =release=) with bounded output buffers and non-blocking exit waiters |
+| =lispm-acp-adapters.el= | Emacs 29.1+ only | Built-in ACP harness presets (=codex-acp=, =claude-acp=, =gemini-acp=, =opencode-acp=, =copilot-acp=, =goose-acp=, =qwen-acp=, =cursor-acp=) and vendor =session/update= normalizers |
+| =lispm-acp-store.el= | Emacs 29.1+ only | Atomic =.eld= session metadata store so ACP sessions survive Emacs restarts |
+| =lispm-acp-agents.el= | =lispm-agent= | Bridges ACP harnesses into =lispm-agents-define=, =lispm-agents-mcp=, =lispm-agents-bridge=, =lispm-job=, and =lispm-agents-status-functions= |
+
+* Usage
+
+** Standalone ACP client
+
+#+begin_src emacs-lisp
+(require 'lispm-acp)
+(require 'lispm-acp-terminal)
+(require 'lispm-acp-adapters)
+
+(let* ((dir default-directory)
+       (term-mgr (lispm-acp-terminal-manager-create dir))
+       (client (lispm-acp-start
+                "gemini"
+                :args '("--experimental-acp")
+                :directory dir
+                :notification-adapter #'lispm-acp-adapters-normalize-raw-output
+                :on-terminal (lambda (_c m p r)
+                               (lispm-acp-terminal-handle term-mgr m p r))
+                :on-update (lambda (_c ev)
+                             (message "ACP event: %S" ev)))))
+  (lispm-acp-initialize
+   client
+   (lambda (_init)
+     (lispm-acp-session-new client dir nil))))
+#+end_src
+
+** With =lispm-agent=
+
+#+begin_src emacs-lisp
+(require 'lispm-acp-agents)
+(lispm-acp-agents-register-defaults)
+#+end_src
+
+Built-in presets stay hidden until their binary is found on =exec-path=.
+
+* Development
+
+#+begin_src sh
+make compile
+make checkdoc
+make test
+#+end_src
+
+* License
+
+AGPL-3.0-or-later. See [[file:LICENSE][LICENSE]].
