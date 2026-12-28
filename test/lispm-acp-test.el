@@ -178,7 +178,6 @@
           ;; Draft must survive transcript redraws intact.
           (should (equal (lispm-acp-ui-input) "draft text"))
           (let ((content (buffer-string)))
-            (should (string-match-p "Gemini CLI (ACP)" content))
             (should (string-match-p "λ >> explain this" content))
             (should (string-match-p "TAB to expand" content))
             (should (string-match-p "Hello world code" content)))

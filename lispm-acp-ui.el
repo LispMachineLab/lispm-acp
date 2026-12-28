@@ -160,6 +160,7 @@
   (available-commands nil)
   prompt-start
   input-start
+  input-end
   footer-overlay
   (render-timer nil)
   (redraw-pending nil)
@@ -183,8 +184,11 @@
 (defun lispm-acp-ui-in-input-p ()
   "Return non-nil when point lies inside the editable composer region."
   (when-let* ((st lispm-acp-ui--state)
-              (start (lispm-acp-ui-state-input-start st)))
-    (and (markerp start) (marker-position start) (>= (point) start))))
+              (start (lispm-acp-ui-state-input-start st))
+              (end (lispm-acp-ui-state-input-end st)))
+    (and (markerp start) (marker-position start)
+         (markerp end) (marker-position end)
+         (>= (point) start) (<= (point) end))))
 
 (defun lispm-acp-ui-prompting-p ()
   "Return non-nil when a permission prompt is awaiting user choice."
@@ -286,13 +290,11 @@
         (push (lispm-acp-ui--render-inline line) out))))
     (string-join (nreverse out) "\n")))
 
-;;;; Platinum toolbar & widget insertion (uses lispm-ui directly)
+;;;; Platinum bottom control bar (Codex layout, uses lispm-ui directly)
 
-(defun lispm-acp-ui--insert-toolbar (st)
-  "Insert the Mac OS 9 Platinum toolbar for UI state ST at point."
-  (let* ((title (or (lispm-acp-ui-state-title st) "ACP"))
-         (dir (abbreviate-file-name (or (lispm-acp-ui-state-directory st) default-directory)))
-         (mode-id (or (lispm-acp-ui-state-mode-id st) "default"))
+(defun lispm-acp-ui--insert-bottom-controls (st)
+  "Insert the Codex-style Mac OS 9 Platinum control bar for ST below composer."
+  (let* ((mode-id (or (lispm-acp-ui-state-mode-id st) "default"))
          (model-id (or (lispm-acp-ui-state-model-id st) "default"))
          (status-badge (cond
                         ((lispm-acp-ui-state-permission st)
@@ -311,21 +313,9 @@
                                  (cons id (or (plist-get m :name) id))))
                              (lispm-acp-ui-state-available-models st))
                      (list (cons model-id model-id)))))
-    (insert "  " (propertize title 'face 'bold)
-            "  " status-badge
-            "  " (propertize dir 'face 'lispm-acp-ui-dim)
-            "\n  ")
+    (insert "\n" (lispm-acp-ui--group-bottom) "\n  ")
     (if (lispm-acp-ui--has-lispm-ui-p)
         (progn
-          (lispm-ui-insert-popup-button
-           (format "Mode: %s" mode-id)
-           modes
-           (lambda (val)
-             (when-let* ((fn (lispm-acp-ui-state-on-set-mode st)))
-               (funcall fn val)))
-           :current mode-id
-           :help "Switch ACP session mode")
-          (insert " ")
           (lispm-ui-insert-popup-button
            (format "Model: %s" model-id)
            models
@@ -334,21 +324,32 @@
                (funcall fn val)))
            :current model-id
            :help "Switch ACP session model")
-          (insert "  ")
+          (insert " ")
+          (lispm-ui-insert-popup-button
+           (format "Mode: %s" mode-id)
+           modes
+           (lambda (val)
+             (when-let* ((fn (lispm-acp-ui-state-on-set-mode st)))
+               (funcall fn val)))
+           :current mode-id
+           :help "Switch ACP session mode")
+          (insert "  " status-badge "  ")
           (when (fboundp 'lispm-ui-insert-bevel-button)
             (lispm-ui-insert-bevel-button
              "Interrupt"
              (lambda () (lispm-acp-ui-cancel))
              :disabled (null (lispm-acp-ui-state-busy-since st))
              :help "Interrupt active ACP turn (C-c C-c)")
-            (insert " ")
-            (lispm-ui-insert-bevel-button
-             "Clear"
-             (lambda () (lispm-acp-ui--run-slash-command "clear" ""))
-             :help "Clear displayed transcript")))
-      (insert (propertize (format "[Mode: %s] [Model: %s]" mode-id model-id)
-                          'face 'lispm-acp-ui-dim)))
-    (insert "\n" (lispm-acp-ui--group-bottom) "\n")))
+            (insert " "))
+          (lispm-ui-insert-push-button
+           "Send"
+           (lambda () (lispm-acp-ui-submit))
+           :default (not (lispm-acp-ui-prompting-p))
+           :help "Send prompt (RET)"))
+      (insert (propertize (format "[Model: %s] [Mode: %s] " model-id mode-id)
+                          'face 'lispm-acp-ui-dim)
+              status-badge))
+    (insert "\n")))
 
 (defun lispm-acp-ui--insert-collapsible (key title badge body face expanded-p)
   "Insert a Platinum group-boxed collapsible item with KEY, TITLE, and BADGE.
@@ -493,28 +494,30 @@ BODY is styled with FACE and shown in full when EXPANDED-P is non-nil."
   "Return the current text in the composer."
   (if-let* ((st lispm-acp-ui--state)
             (start (lispm-acp-ui-state-input-start st))
-            ((marker-position start)))
-      (buffer-substring-no-properties start (point-max))
+            (end (lispm-acp-ui-state-input-end st))
+            ((and (marker-position start) (marker-position end))))
+      (buffer-substring-no-properties start end)
     ""))
 
 (defun lispm-acp-ui-set-input (text)
   "Replace the composer text with TEXT."
   (when-let* ((st lispm-acp-ui--state)
               (start (lispm-acp-ui-state-input-start st))
-              ((marker-position start)))
+              (end (lispm-acp-ui-state-input-end st))
+              ((and (marker-position start) (marker-position end))))
     (let ((inhibit-read-only t))
-      (delete-region start (point-max))
-      (goto-char (point-max))
+      (delete-region start end)
+      (goto-char start)
       (insert text))
     (lispm-acp-ui--update-footer)))
 
 (defun lispm-acp-ui-insert-input (text)
   "Insert TEXT into the composer of the current ACP buffer without submitting."
   (when-let* ((st lispm-acp-ui--state)
-              (start (lispm-acp-ui-state-input-start st))
-              ((marker-position start)))
+              (end (lispm-acp-ui-state-input-end st))
+              ((marker-position end)))
     (let ((inhibit-read-only t))
-      (goto-char (point-max))
+      (goto-char end)
       (insert text))
     (lispm-acp-ui--update-footer)))
 
@@ -551,7 +554,7 @@ BODY is styled with FACE and shown in full when EXPANDED-P is non-nil."
      "\n")))
 
 (defun lispm-acp-ui--update-footer (&rest changed)
-  "Update the bottom Platinum rule, placeholder, hints, or slash menu overlay.
+  "Update the slash-command menu or hint overlay below the bottom control bar.
 When CHANGED is non-nil (such as from `after-change-functions'), reset
 the active slash-menu selection to the first item."
   (when-let* ((st lispm-acp-ui--state)
@@ -561,31 +564,19 @@ the active slash-menu selection to the first item."
       (setf (lispm-acp-ui-state-menu-choice st) 0))
     (save-match-data
       (let* ((menu (lispm-acp-ui--menu))
-             (empty-p (string-empty-p (lispm-acp-ui-input)))
              (hint (if (display-graphic-p)
                        "  / commands · RET send · S-RET newline · TAB expand · C-c C-c interrupt"
                      "  / commands · RET send · C-j newline · TAB expand · C-c C-c interrupt"))
-             (placeholder
-              (if empty-p
-                  (propertize
-                   (if (lispm-acp-ui-prompting-p)
-                       "Click a button above, press 1..4, or C-c C-a / C-c C-d"
-                     "Ask anything, or type / for commands")
-                   'face 'lispm-acp-ui-dim)
-                ""))
              (below (if menu
                         (lispm-acp-ui--menu-lines menu (lispm-acp-ui-state-menu-choice st))
                       (propertize hint 'face 'lispm-acp-ui-dim))))
         (move-overlay ov (point-max) (point-max))
-        (let ((str (concat placeholder "\n" (lispm-acp-ui--group-bottom) "\n" below)))
-          (when (> (length str) 0)
-            (put-text-property 0 1 'cursor t str))
-          (overlay-put ov 'after-string str))))))
+        (overlay-put ov 'after-string below)))))
 
 ;;;; Coalesced redraw & spinner
 
 (defun lispm-acp-ui-redraw (buffer)
-  "Redraw the read-only Platinum toolbar and transcript area of BUFFER."
+  "Redraw the transcript above and Platinum control bar below composer in BUFFER."
   (when (lispm-acp-ui-buffer-p buffer)
     (with-current-buffer buffer
       (let ((st lispm-acp-ui--state))
@@ -597,26 +588,39 @@ the active slash-menu selection to the first item."
                (inhibit-modification-hooks t)
                (old-start (marker-position (lispm-acp-ui-state-prompt-start st)))
                (old-input-start (marker-position (lispm-acp-ui-state-input-start st)))
-               (was-in-input (>= (point) old-input-start))
+               (old-input-end (marker-position (lispm-acp-ui-state-input-end st)))
+               (was-in-input (and (>= (point) old-input-start) (<= (point) old-input-end)))
                (input-offset (- (point) old-input-start))
-               (old-point (point)))
+               (old-point (point))
+               (draft (buffer-substring-no-properties old-input-start old-input-end))
+               (title (or (lispm-acp-ui-state-title st) "ACP"))
+               (dir (abbreviate-file-name (or (lispm-acp-ui-state-directory st) default-directory))))
           (delete-region (point-min) old-start)
           (goto-char (point-min))
-          (lispm-acp-ui--insert-toolbar st)
           (dolist (item (lispm-acp-ui-state-items st))
             (insert "\n")
             (lispm-acp-ui--insert-item st item)
             (insert "\n"))
           (lispm-acp-ui--insert-status st)
-          (insert "\n" (lispm-acp-ui--group-top "Prompt") "\n")
+          (insert "\n" (lispm-acp-ui--group-top (format "%s · %s" title dir)) "\n")
           (add-text-properties (point-min) (point)
                                '(read-only t front-sticky (read-only) rear-nonsticky (read-only)))
           (set-marker (lispm-acp-ui-state-prompt-start st) (point))
           (let ((prompt-len (+ 2 (length lispm-acp-ui-prompt))))
             (set-marker (lispm-acp-ui-state-input-start st)
                         (min (point-max) (+ (point) prompt-len))))
+          ;; Rebuild the read-only bottom control bar after the composer draft.
+          (let ((tail-start (marker-position (lispm-acp-ui-state-input-start st))))
+            (delete-region tail-start (point-max))
+            (goto-char tail-start)
+            (insert draft)
+            (let ((bar-start (point)))
+              (lispm-acp-ui--insert-bottom-controls st)
+              (add-text-properties bar-start (point)
+                                   '(read-only t front-sticky nil rear-nonsticky (read-only)))
+              (set-marker (lispm-acp-ui-state-input-end st) bar-start)))
           (if was-in-input
-              (goto-char (min (point-max)
+              (goto-char (min (marker-position (lispm-acp-ui-state-input-end st))
                               (+ (marker-position (lispm-acp-ui-state-input-start st))
                                  (max 0 input-offset))))
             (goto-char (min old-point (marker-position (lispm-acp-ui-state-prompt-start st)))))
@@ -690,7 +694,7 @@ the active slash-menu selection to the first item."
      ((not (lispm-acp-ui-in-input-p))
       (if (get-text-property (point) 'lispm-acp-item-key)
           (lispm-acp-ui-toggle-expand)
-        (goto-char (point-max))))
+        (goto-char (lispm-acp-ui-state-input-end st))))
      ((lispm-acp-ui--menu)
       (let* ((menu (lispm-acp-ui--menu))
              (idx (min (lispm-acp-ui-state-menu-choice st) (1- (length menu))))
@@ -715,10 +719,11 @@ the active slash-menu selection to the first item."
 (defun lispm-acp-ui-newline ()
   "Insert a newline inside the composer."
   (interactive)
-  (unless (lispm-acp-ui-in-input-p)
-    (goto-char (point-max)))
-  (insert "\n")
-  (lispm-acp-ui--update-footer))
+  (when-let* ((st lispm-acp-ui--state))
+    (unless (lispm-acp-ui-in-input-p)
+      (goto-char (lispm-acp-ui-state-input-end st)))
+    (insert "\n")
+    (lispm-acp-ui--update-footer)))
 
 (defun lispm-acp-ui-toggle-expand ()
   "Toggle expanded view for the collapsible item at point."
@@ -908,6 +913,7 @@ ON-SET-MODE, and ON-SET-MODEL wire interactive actions."
                   (put-text-property prompt-mark (point) 'front-sticky '(read-only))
                   (put-text-property prompt-mark (point) 'rear-nonsticky '(read-only face))))
              (input-mark (copy-marker (point)))
+             (input-end-mark (copy-marker (point) t))
              (ov (make-overlay (point-max) (point-max) nil t t))
              (st (lispm-acp-ui-state--make
                   :title title
@@ -918,6 +924,7 @@ ON-SET-MODE, and ON-SET-MODEL wire interactive actions."
                   :available-models available-models
                   :prompt-start prompt-mark
                   :input-start input-mark
+                  :input-end input-end-mark
                   :footer-overlay ov
                   :on-submit on-submit
                   :on-cancel on-cancel
