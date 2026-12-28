@@ -880,6 +880,7 @@ the active slash-menu selection to the first item."
   "Major mode for interacting with an ACP coding agent in Mac OS 9 Platinum UI."
   (setq-local truncate-lines nil)
   (setq-local word-wrap t)
+  (setq-local display-line-numbers nil)
   (when (fboundp 'lispm-ui-palette-update)
     (lispm-ui-palette-update))
   (add-hook 'after-change-functions #'lispm-acp-ui--update-footer nil t))
