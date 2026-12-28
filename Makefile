@@ -7,7 +7,7 @@ LISPM_UI ?= ../lispm-ui
 LISPM_AUTH ?= ../lispm-auth
 LISPM_KERNEL ?= ../lispm-kernel/lisp
 
-CORE_FILES = lispm-acp.el lispm-acp-terminal.el lispm-acp-adapters.el lispm-acp-store.el
+CORE_FILES = lispm-acp.el lispm-acp-terminal.el lispm-acp-adapters.el lispm-acp-store.el lispm-acp-ui.el
 ALL_FILES = $(CORE_FILES) lispm-acp-agents.el
 EXTRA_LOAD_PATH = $(foreach dir,$(wildcard $(LISPM_UI) $(LISPM_AUTH) $(LISPM_KERNEL) $(LISPM_AGENT)),-L $(dir))
 LOAD_PATH = -L . $(EXTRA_LOAD_PATH)

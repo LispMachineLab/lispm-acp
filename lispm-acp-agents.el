@@ -55,6 +55,7 @@
 (require 'lispm-acp-terminal)
 (require 'lispm-acp-adapters)
 (require 'lispm-acp-store)
+(require 'lispm-acp-ui)
 (require 'lispm-agents-context)
 (require 'lispm-core)
 (require 'lispm-job)
@@ -110,8 +111,6 @@ When nil or non-positive, chunks are inserted immediately.")
   (active-callback nil)
   (active-job nil)
   (pending-permissions nil)
-  (pending-render nil)
-  (render-timer nil)
   (pending-calls nil)
   (recent-calls nil)
   (turn-count 0)
@@ -163,53 +162,6 @@ Registered on `lispm-agents-status-functions'."
 
 (add-hook 'lispm-agents-status-functions #'lispm-acp-agents-buffer-status)
 
-;;;; Coalesced buffer rendering
-
-(defun lispm-acp-agents--flush-render (buffer)
-  "Flush queued text segments into ACP BUFFER in a single edit."
-  (when (lispm-acp-agents-buffer-p buffer)
-    (let ((sess (buffer-local-value 'lispm-acp-agents--session buffer)))
-      (when-let* ((timer (lispm-acp-agents-session-render-timer sess)))
-        (cancel-timer timer)
-        (setf (lispm-acp-agents-session-render-timer sess) nil))
-      (when-let* ((items (nreverse (lispm-acp-agents-session-pending-render sess))))
-        (setf (lispm-acp-agents-session-pending-render sess) nil)
-        (with-current-buffer buffer
-          (let ((inhibit-read-only t)
-                (at-end (= (point) (point-max))))
-            (save-excursion
-              (goto-char (point-max))
-              (dolist (item items)
-                (let ((start (point))
-                      (text (car item))
-                      (face (cdr item)))
-                  (insert text)
-                  (when face
-                    (add-text-properties start (point) (list 'face face))))))
-            (when at-end
-              (goto-char (point-max)))))))))
-
-(defun lispm-acp-agents--append (buffer text &optional face immediate)
-  "Enqueue TEXT for ACP BUFFER with optional FACE.
-When IMMEDIATE is non-nil or `lispm-acp-agents-render-interval' is nil,
-flush immediately."
-  (when (and (lispm-acp-agents-buffer-p buffer)
-             (stringp text) (not (string-empty-p text)))
-    (let ((sess (buffer-local-value 'lispm-acp-agents--session buffer)))
-      (push (cons text face) (lispm-acp-agents-session-pending-render sess))
-      (if (or immediate
-              (not (and (numberp lispm-acp-agents-render-interval)
-                        (> lispm-acp-agents-render-interval 0))))
-          (lispm-acp-agents--flush-render buffer)
-        (unless (lispm-acp-agents-session-render-timer sess)
-          (setf (lispm-acp-agents-session-render-timer sess)
-                (run-at-time lispm-acp-agents-render-interval nil
-                             #'lispm-acp-agents--flush-render buffer)))))))
-
-(defun lispm-acp-agents--append-line (buffer text &optional face immediate)
-  "Append TEXT followed by a newline to ACP BUFFER with FACE and IMMEDIATE."
-  (lispm-acp-agents--append buffer (concat text "\n") face immediate))
-
 ;;;; Work tracking & update handling
 
 (defun lispm-acp-agents--record-tool-call (sess event)
@@ -241,18 +193,6 @@ flush immediately."
         (setf (lispm-acp-agents-session-pending-calls sess)
               (append (lispm-acp-agents-session-pending-calls sess) (list entry)))))))
 
-(defun lispm-acp-agents--render-plan (buffer entries)
-  "Render ACP plan ENTRIES into BUFFER."
-  (when (and (listp entries) entries)
-    (lispm-acp-agents--append-line buffer "[plan]" 'font-lock-keyword-face)
-    (dolist (entry entries)
-      (lispm-acp-agents--append-line
-       buffer
-       (format "  - [%s] %s"
-               (or (plist-get entry :status) "pending")
-               (or (plist-get entry :content) ""))
-       'font-lock-comment-face))))
-
 (defun lispm-acp-agents--handle-update (buffer _client event)
   "Handle normalized ACP update EVENT for BUFFER."
   (when (lispm-acp-agents-buffer-p buffer)
@@ -262,27 +202,28 @@ flush immediately."
          (let ((text (or (plist-get event :text) "")))
            (when-let* ((collector (lispm-acp-agents-session-reply-collector sess)))
              (lispm-chunk-collector-push collector text))
-           (lispm-acp-agents--append buffer text)))
+           (lispm-acp-ui-append-text buffer text)))
         ('agent_thought_chunk
-         (lispm-acp-agents--append buffer (or (plist-get event :text) "") 'shadow))
+         (lispm-acp-ui-append-thought buffer (or (plist-get event :text) "")))
         ((or 'tool_call 'tool_call_update)
          (lispm-acp-agents--record-tool-call sess event)
-         (lispm-acp-agents--append-line
+         (lispm-acp-ui-upsert-tool
           buffer
-          (format "[tool %s: %s]"
-                  (or (plist-get event :status) "running")
-                  (or (plist-get event :title) (plist-get event :tool-call-id) "call"))
-          'font-lock-comment-face)
-         (when-let* ((out (plist-get event :text))
-                     ((and (stringp out) (not (string-blank-p out)))))
-           (lispm-acp-agents--append-line buffer out 'shadow))
+          (plist-get event :tool-call-id)
+          (or (plist-get event :title) (plist-get event :tool-kind) "tool")
+          (or (plist-get event :status) "in_progress")
+          (when-let* ((raw (plist-get event :raw-input)))
+            (truncate-string-to-width (format "%s" raw) 80 nil nil "…"))
+          (plist-get event :text))
          (lispm-emit-change buffer '(calls)))
         ('plan
-         (lispm-acp-agents--render-plan buffer (plist-get event :entries)))
+         (lispm-acp-ui-set-plan buffer (plist-get event :entries)))
         ('current_mode_update
          (when-let* ((mode-id (plist-get event :mode-id)))
-           (lispm-acp-agents--append-line
-            buffer (format "[mode: %s]" mode-id) 'font-lock-keyword-face)))
+           (lispm-acp-ui-set-metadata buffer :mode-id mode-id)
+           (lispm-acp-ui-push-note buffer (format "Mode switched to %s" mode-id) 'accent t)))
+        ('available_commands_update
+         (lispm-acp-ui-set-metadata buffer :available-commands (plist-get event :commands)))
         (_ nil)))))
 
 ;;;; Asynchronous permission & scoped filesystem callbacks
@@ -317,10 +258,8 @@ flush immediately."
                            :respond respond)))
           (setf (lispm-acp-agents-session-pending-permissions sess)
                 (append (lispm-acp-agents-session-pending-permissions sess) (list entry)))
-          (lispm-acp-agents--append-line
-           buffer
-           (format "[permission pending: %s (C-c C-a approve / C-c C-d deny)]" title)
-           'warning t)
+          (lispm-acp-ui-set-permission
+           buffer (car (lispm-acp-agents-session-pending-permissions sess)))
           (lispm-emit-change buffer '(status)))))))
 
 (defun lispm-acp-agents-resolve-permission (buffer allow-p &optional option-id)
@@ -334,12 +273,14 @@ overrides the selected ACP option id.  Return non-nil if a request existed."
         (let ((outcome (lispm-acp-agents--permission-outcome
                         (plist-get entry :options)
                         (or option-id allow-p))))
-          (lispm-acp-agents--append-line
+          (lispm-acp-ui-push-note
            buffer
-           (format "[permission %s: %s]"
+           (format "Permission %s: %s"
                    (if allow-p "approved" "denied")
                    (plist-get entry :title))
-           'font-lock-comment-face t)
+           (if allow-p 'dim 'warning) t)
+          (lispm-acp-ui-set-permission
+           buffer (car (lispm-acp-agents-session-pending-permissions sess)))
           (funcall (plist-get entry :respond) outcome)
           (lispm-emit-change buffer '(status))
           t)))))
@@ -430,7 +371,8 @@ overrides the selected ACP option id.  Return non-nil if a request existed."
           (lispm-job-register buffer 'acp-prompt
                               (lambda () (lispm-acp-cancel client))
                               (list :agent (lispm-acp-agents-session-agent sess))))
-    (lispm-acp-agents--append-line buffer (format "\n> %s\n" text) 'bold t)
+    (lispm-acp-ui-push-user buffer text)
+    (lispm-acp-ui-set-busy buffer t)
     (lispm-emit-change buffer '(turn status))
     (lispm-acp-prompt
      client
@@ -447,7 +389,6 @@ overrides the selected ACP option id.  Return non-nil if a request existed."
   "Finalize the active turn in BUFFER, settle callback, and drain queue.
 When ERROR-TEXT is non-nil, report it instead of streamed chunks."
   (when (lispm-acp-agents-buffer-p buffer)
-    (lispm-acp-agents--flush-render buffer)
     (let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer))
            (collector (lispm-acp-agents-session-reply-collector sess))
            (reply (or error-text
@@ -460,8 +401,8 @@ When ERROR-TEXT is non-nil, report it instead of streamed chunks."
             (lispm-acp-agents-session-turn-time sess) (float-time)
             (lispm-acp-agents-session-turn-ended sess) t)
       (when error-text
-        (lispm-acp-agents--append-line buffer (format "\n[%s]" error-text) 'error t))
-      (lispm-acp-agents--append buffer "\n" nil t)
+        (lispm-acp-ui-push-note buffer error-text 'error t))
+      (lispm-acp-ui-set-busy buffer nil)
       (lispm-emit-change buffer '(turn status calls))
       (when cb
         (with-demoted-errors "lispm-acp-agents answer callback: %S"
@@ -515,21 +456,12 @@ non-nil, call it with the agent's final reply text once the turn ends."
 
 ;;;; Interactive mode & commands
 
-(defvar-keymap lispm-acp-agents-mode-map
-  :doc "Keymap for `lispm-acp-agents-mode'."
-  "RET" #'lispm-acp-agents-prompt-interactive
-  "i" #'lispm-acp-agents-prompt-interactive
-  "C-c C-a" #'lispm-acp-agents-approve
-  "C-c C-d" #'lispm-acp-agents-deny
-  "C-c C-m" #'lispm-acp-agents-set-mode
-  "C-c C-M" #'lispm-acp-agents-set-model
-  "C-c C-c" #'lispm-acp-agents-cancel-current
-  "q" #'quit-window)
+(define-derived-mode lispm-acp-agents-mode lispm-acp-ui-mode "LispM-ACP"
+  "Major mode for interacting with an ACP coding agent inside Emacs.")
 
-(define-derived-mode lispm-acp-agents-mode special-mode "LispM-ACP"
-  "Major mode for interacting with an ACP coding agent inside Emacs."
-  (setq-local truncate-lines nil)
-  (setq-local word-wrap t))
+(defvar lispm-desktop-conversation-modes)
+(with-eval-after-load 'lispm-desktop-interface
+  (add-to-list 'lispm-desktop-conversation-modes 'lispm-acp-ui-mode))
 
 (defun lispm-acp-agents-prompt-interactive (text)
   "Prompt the user for TEXT and deliver it to the current ACP buffer."
@@ -537,54 +469,62 @@ non-nil, call it with the agent's final reply text once the turn ends."
   (unless (string-blank-p text)
     (lispm-acp-agents-deliver (current-buffer) text)))
 
-(defun lispm-acp-agents-set-mode (mode-id)
-  "Switch the current ACP session to MODE-ID."
-  (interactive
-   (let* ((sess (or lispm-acp-agents--session
-                    (user-error "Not in an ACP session buffer")))
-          (modes (plist-get (lispm-acp-client-modes
-                             (lispm-acp-agents-session-client sess))
-                            :availableModes))
-          (ids (mapcar (lambda (m) (plist-get m :id)) modes)))
-     (list (if ids
-               (completing-read "ACP mode: " ids nil nil)
-             (read-string "ACP mode id: ")))))
-  (let* ((buf (current-buffer))
-         (client (lispm-acp-agents-session-client lispm-acp-agents--session)))
-    (lispm-acp-session-set-mode
-     client mode-id
-     (lambda (_res)
-       (lispm-acp-agents--append-line buf (format "[mode: %s]" mode-id)
-                                      'font-lock-keyword-face t))
-     (lambda (err)
-       (lispm-acp-agents--append-line
-        buf (format "[mode error: %s]" (or (plist-get err :message) err))
-        'error t)))))
+(defun lispm-acp-agents--read-mode (sess)
+  "Prompt interactively for an ACP mode id on SESS."
+  (let* ((modes (plist-get (lispm-acp-client-modes
+                            (lispm-acp-agents-session-client sess))
+                           :availableModes))
+         (ids (mapcar (lambda (m) (plist-get m :id)) modes)))
+    (if ids
+        (completing-read "ACP mode: " ids nil nil)
+      (read-string "ACP mode id: "))))
 
-(defun lispm-acp-agents-set-model (model-id)
-  "Switch the current ACP session to MODEL-ID."
-  (interactive
-   (let* ((sess (or lispm-acp-agents--session
-                    (user-error "Not in an ACP session buffer")))
-          (models (plist-get (lispm-acp-client-models
-                              (lispm-acp-agents-session-client sess))
-                             :availableModels))
-          (ids (mapcar (lambda (m) (or (plist-get m :modelId) (plist-get m :id)))
-                       models)))
-     (list (if ids
-               (completing-read "ACP model: " ids nil nil)
-             (read-string "ACP model id: ")))))
-  (let* ((buf (current-buffer))
-         (client (lispm-acp-agents-session-client lispm-acp-agents--session)))
-    (lispm-acp-session-set-model
-     client model-id
+(defun lispm-acp-agents-set-mode (&optional mode-id)
+  "Switch the current ACP session to MODE-ID."
+  (interactive)
+  (let* ((sess (or lispm-acp-agents--session
+                   (user-error "Not in an ACP session buffer")))
+         (chosen (or (and (stringp mode-id) (not (string-blank-p mode-id)) mode-id)
+                     (lispm-acp-agents--read-mode sess)))
+         (buf (current-buffer))
+         (client (lispm-acp-agents-session-client sess)))
+    (lispm-acp-session-set-mode
+     client chosen
      (lambda (_res)
-       (lispm-acp-agents--append-line buf (format "[model: %s]" model-id)
-                                      'font-lock-keyword-face t))
+       (lispm-acp-ui-set-metadata buf :mode-id chosen)
+       (lispm-acp-ui-push-note buf (format "Mode switched to %s" chosen) 'accent t))
      (lambda (err)
-       (lispm-acp-agents--append-line
-        buf (format "[model error: %s]" (or (plist-get err :message) err))
-        'error t)))))
+       (lispm-acp-ui-push-note
+        buf (format "Mode error: %s" (or (plist-get err :message) err)) 'error t)))))
+
+(defun lispm-acp-agents--read-model (sess)
+  "Prompt interactively for an ACP model id on SESS."
+  (let* ((models (plist-get (lispm-acp-client-models
+                             (lispm-acp-agents-session-client sess))
+                            :availableModels))
+         (ids (mapcar (lambda (m) (or (plist-get m :modelId) (plist-get m :id)))
+                      models)))
+    (if ids
+        (completing-read "ACP model: " ids nil nil)
+      (read-string "ACP model id: "))))
+
+(defun lispm-acp-agents-set-model (&optional model-id)
+  "Switch the current ACP session to MODEL-ID."
+  (interactive)
+  (let* ((sess (or lispm-acp-agents--session
+                   (user-error "Not in an ACP session buffer")))
+         (chosen (or (and (stringp model-id) (not (string-blank-p model-id)) model-id)
+                     (lispm-acp-agents--read-model sess)))
+         (buf (current-buffer))
+         (client (lispm-acp-agents-session-client sess)))
+    (lispm-acp-session-set-model
+     client chosen
+     (lambda (_res)
+       (lispm-acp-ui-set-metadata buf :model-id chosen)
+       (lispm-acp-ui-push-note buf (format "Model switched to %s" chosen) 'accent t))
+     (lambda (err)
+       (lispm-acp-ui-push-note
+        buf (format "Model error: %s" (or (plist-get err :message) err)) 'error t)))))
 
 (defun lispm-acp-agents-cancel-current ()
   "Cancel the active ACP turn in the current buffer."
@@ -596,7 +536,7 @@ non-nil, call it with the agent's final reply text once the turn ends."
             (setf (lispm-acp-agents-session-active-job sess) nil)
             (lispm-job-cancel job))
         (lispm-acp-cancel (lispm-acp-agents-session-client sess)))
-      (lispm-acp-agents--append-line (current-buffer) "[cancelled]" 'warning t))))
+      (lispm-acp-ui-push-note (current-buffer) "Interrupted" 'warning t))))
 
 ;;;; Session lifecycle
 
@@ -612,10 +552,8 @@ non-nil, call it with the agent's final reply text once the turn ends."
 (defun lispm-acp-agents--cleanup-buffer ()
   "Stop the ACP client, terminals, timers, jobs, and context servers on kill."
   (let ((buf (current-buffer)))
+    (lispm-acp-ui-cleanup buf)
     (when-let* ((sess lispm-acp-agents--session))
-      (when-let* ((timer (lispm-acp-agents-session-render-timer sess)))
-        (cancel-timer timer)
-        (setf (lispm-acp-agents-session-render-timer sess) nil))
       (setf (lispm-acp-agents-session-pending-permissions sess) nil)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue sess "ACP session buffer killed")
@@ -628,14 +566,15 @@ non-nil, call it with the agent's final reply text once the turn ends."
   "Handle ACP transport exit EVENT for BUFFER."
   (when (buffer-live-p buffer)
     (when-let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer)))
-      (lispm-acp-agents--flush-render buffer)
       (setf (lispm-acp-agents-session-pending-permissions sess) nil)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue
        sess (format "ACP process exited: %s" (string-trim event)))
       (lispm-acp-terminal-cleanup (lispm-acp-agents-session-terminal-manager sess)))
-    (lispm-acp-agents--append-line
-     buffer (format "\n[ACP process exited: %s]" (string-trim event)) 'warning t)
+    (lispm-acp-ui-set-permission buffer nil)
+    (lispm-acp-ui-set-busy buffer nil)
+    (lispm-acp-ui-push-note
+     buffer (format "ACP process exited: %s" (string-trim event)) 'warning t)
     (lispm-agents-context-release buffer)
     (lispm-emit-change buffer '(agents status))))
 
@@ -653,6 +592,12 @@ Pass MCP-SPECS, record STARTED, and resume RESUME-SESSION-ID when non-nil."
               (let ((sid (or (plist-get res :sessionId) resume-session-id)))
                 (with-current-buffer buffer
                   (setq lispm-agents-buffer-session-id sid))
+                (lispm-acp-ui-set-metadata
+                 buffer
+                 :mode-id (lispm-acp-client-current-mode-id client)
+                 :model-id (lispm-acp-client-current-model-id client)
+                 :available-modes (plist-get (lispm-acp-client-modes client) :availableModes)
+                 :available-models (plist-get (lispm-acp-client-models client) :availableModels))
                 (lispm-acp-store-upsert
                  agent sid dir
                  (format "%s · %s" name
@@ -662,9 +607,9 @@ Pass MCP-SPECS, record STARTED, and resume RESUME-SESSION-ID when non-nil."
                 (lispm-acp-agents--drain-queue buffer)))))
          (on-err
           (lambda (err)
-            (lispm-acp-agents--append-line
+            (lispm-acp-ui-push-note
              buffer
-             (format "[ACP session error: %s]" (or (plist-get err :message) err))
+             (format "ACP session error: %s" (or (plist-get err :message) err))
              'error t))))
     (if resume-session-id
         (lispm-acp-session-load client resume-session-id dir mcp-specs on-ready on-err)
@@ -689,17 +634,17 @@ Operates on BUFFER with MCP-SPECS, STARTED timestamp, and RESUME-SESSION-ID."
                   (lispm-acp-agents--open-session
                    buffer sess mcp-specs started resume-session-id)))
               (lambda (err)
-                (lispm-acp-agents--append-line
+                (lispm-acp-ui-push-note
                  buffer
-                 (format "[ACP authenticate error: %s]" (or (plist-get err :message) err))
+                 (format "ACP authenticate error: %s" (or (plist-get err :message) err))
                  'error t))
               auth-params)
            (lispm-acp-agents--open-session
             buffer sess mcp-specs started resume-session-id))))
      (lambda (err)
-       (lispm-acp-agents--append-line
+       (lispm-acp-ui-push-note
         buffer
-        (format "[ACP initialize error: %s]" (or (plist-get err :message) err))
+        (format "ACP initialize error: %s" (or (plist-get err :message) err))
         'error t)))))
 
 (defun lispm-acp-agents-start (agent directory &optional resume-session-id transport)
@@ -773,8 +718,25 @@ When RESUME-SESSION-ID is non-nil, call `session/load' instead of
                       lispm-agents-buffer-launched started
                       lispm-acp-agents--session sess)
                 (add-hook 'kill-buffer-hook #'lispm-acp-agents--cleanup-buffer nil t)
-                (lispm-acp-agents--append-line
-                 buffer (format "[%s · %s]" name (abbreviate-file-name dir)) 'bold t))
+                (lispm-acp-ui-init
+                 buffer
+                 :title name
+                 :directory dir
+                 :on-submit (lambda (text) (lispm-acp-agents-deliver buffer text))
+                 :on-cancel (lambda ()
+                              (when (buffer-live-p buffer)
+                                (with-current-buffer buffer
+                                  (lispm-acp-agents-cancel-current))))
+                 :on-permission (lambda (allow-p opt-id)
+                                  (lispm-acp-agents-resolve-permission buffer allow-p opt-id))
+                 :on-set-mode (lambda (m)
+                                (when (buffer-live-p buffer)
+                                  (with-current-buffer buffer
+                                    (lispm-acp-agents-set-mode m))))
+                 :on-set-model (lambda (m)
+                                 (when (buffer-live-p buffer)
+                                   (with-current-buffer buffer
+                                     (lispm-acp-agents-set-model m))))))
               (unless mcp-server
                 (lispm-agents-context-bind (lispm-agents-context-presence-make) buffer))
               (lispm-acp-agents--handshake buffer sess mcp-specs started resume-session-id)
@@ -830,7 +792,9 @@ HTTP MCP injection, scoped `fs/*', and scoped `terminal/*' support."
                                              (plist-get session :id)))
            :buffer-p (lambda (buffer) (lispm-acp-agents-buffer-p buffer agent))
            :send (lambda (buffer text)
-                   (lispm-acp-agents-deliver buffer text))
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (lispm-acp-ui-insert-input text))))
            :submit (lambda (buffer text)
                      (lispm-acp-agents-deliver buffer text))
            :ready #'lispm-acp-agents-ready-p

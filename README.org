@@ -12,6 +12,7 @@ Protocol (ACP).
 | =lispm-acp-terminal.el= | Emacs 29.1+ only | Directory-scoped client-hosted =terminal/*= subprocess manager (=create=, =output=, =wait_for_exit=, =kill=, =release=) with bounded output buffers and non-blocking exit waiters |
 | =lispm-acp-adapters.el= | Emacs 29.1+ only | Built-in ACP harness presets (=codex-acp=, =claude-acp=, =gemini-acp=, =opencode-acp=, =copilot-acp=, =goose-acp=, =qwen-acp=, =cursor-acp=) and vendor =session/update= normalizers |
 | =lispm-acp-store.el= | Emacs 29.1+ only | Atomic =.eld= session metadata store so ACP sessions survive Emacs restarts |
+| =lispm-acp-ui.el= | Emacs 29.1+ only | LispM / Claude-Code style chat UI (=λ >> = composer, Markdown, collapsible tool/thought blocks, spinner, inline permission selector, =/= slash menu) |
 | =lispm-acp-agents.el= | =lispm-agent= | Bridges ACP harnesses into =lispm-agents-define=, =lispm-agents-mcp=, =lispm-agents-bridge=, =lispm-job=, and =lispm-agents-status-functions= |
 
 * Usage
