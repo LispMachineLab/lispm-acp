@@ -1,4 +1,4 @@
-;;; lispm-acp-ui.el --- Claude-Code / LispM-style chat UI for ACP -*- lexical-binding: t; -*-
+;;; lispm-acp-ui.el --- Mac OS 9 Platinum chat UI for ACP using lispm-ui -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Ryan.K
 
@@ -26,25 +26,21 @@
 
 ;;; Commentary:
 
-;; Native Emacs chat UI for ACP sessions matching LispM's `lispm-chat'
-;; layout and interaction style:
+;; Mac OS 9 Platinum chat interface for ACP sessions built directly on
+;; `lispm-ui' controls (`lispm-ui-controls', `lispm-ui-controls-extra',
+;; `lispm-ui-feedback', and `lispm-ui-palette'):
 ;;
-;;   λ >> what you asked
+;;   - Top Platinum toolbar with status badge, Mode / Model pop-up menus,
+;;     and Interrupt / Clear bevel buttons;
+;;   - Engraved Mac OS 9 group boxes (`lispm-ui-group-edge') for
+;;     collapsible Thinking blocks, Tool calls, Plans, and Permission
+;;     dialogs with clickable Platinum push buttons (`Allow once' ringed
+;;     as default, `Reject');
+;;   - Editable multi-line bottom composer with clickable `Send' default
+;;     push button, `/' slash-command menu, and `M-p' / `M-n' history.
 ;;
-;;   ⏺ What the agent said.
-;;
-;;   ⏺ Read(lispm-acp.el)
-;;     ⎿  Read 241 lines
-;;
-;;   ✻ Working… (4s · C-c C-c to interrupt)
-;;   ──────────────────────────────────────
-;;   λ >> your next message
-;;   ──────────────────────────────────────
-;;     / for commands · RET send · S-RET newline · TAB expand · C-c C-c interrupt
-;;
-;; Zero external dependencies beyond Emacs 29.1+.  The transcript above the
-;; composer is read-only and redrawn incrementally from a pure item list;
-;; the composer at the bottom stays editable at all times.
+;; When `lispm-ui' is unavailable (minimal headless batch environments),
+;; degrades gracefully to plain text controls.
 
 ;;; Code:
 
@@ -52,19 +48,34 @@
 (require 'seq)
 (require 'subr-x)
 
+(require 'lispm-ui-palette nil t)
+(require 'lispm-ui-controls nil t)
+(require 'lispm-ui-controls-extra nil t)
+(require 'lispm-ui-feedback nil t)
+
+(declare-function lispm-ui-palette-update "lispm-ui-palette" (&rest _))
+(declare-function lispm-ui-color "lispm-ui-palette" (name))
+(declare-function lispm-ui-group-edge "lispm-ui-controls" (width &optional title bottom))
+(declare-function lispm-ui-insert-push-button "lispm-ui-controls" (label action &rest args))
+(declare-function lispm-ui-insert-popup-button "lispm-ui-controls" (label choices action &rest args))
+(declare-function lispm-ui-insert-bevel-button "lispm-ui-controls-extra" (label action &rest args))
+(declare-function lispm-ui-badge "lispm-ui-feedback" (label &rest args))
+(declare-function lispm-ui-spinner-frame "lispm-ui-feedback" (&optional step label tone))
+(declare-function lispm-ui-tty-p "lispm-ui-base" ())
+
 ;;;; Customization & faces
 
 (defgroup lispm-acp-ui nil
-  "Chat UI for ACP agent sessions."
+  "Mac OS 9 Platinum chat UI for ACP agent sessions."
   :group 'tools
   :prefix "lispm-acp-ui-")
 
-(defface lispm-acp-ui-user '((t :inherit shadow))
+(defface lispm-acp-ui-user '((t :inherit default :weight semibold))
   "Face for user prompts in the ACP transcript."
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-dim '((t :inherit shadow))
-  "Face for rules, hints, notes, and secondary output."
+  "Face for secondary labels, hints, and collapsed previews."
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-thought '((t :inherit shadow :slant italic))
@@ -76,7 +87,7 @@
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-ok '((t :inherit success))
-  "Face for completed tool call markers."
+  "Face for completed status indicators."
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-error '((t :inherit error))
@@ -84,15 +95,15 @@
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-pending '((t :inherit warning))
-  "Face for running tool calls and pending permission prompts."
+  "Face for running tool calls and pending permissions."
   :group 'lispm-acp-ui)
 
 (defface lispm-acp-ui-code '((t :inherit font-lock-constant-face))
   "Face for inline and fenced code in agent replies."
   :group 'lispm-acp-ui)
 
-(defface lispm-acp-ui-accent '((t :inherit font-lock-keyword-face))
-  "Face for the input prompt, spinner, and active menu selection."
+(defface lispm-acp-ui-accent '((t :inherit font-lock-keyword-face :weight bold))
+  "Face for the prompt prefix and active menu selection."
   :group 'lispm-acp-ui)
 
 (defcustom lispm-acp-ui-prompt "λ >> "
@@ -115,9 +126,6 @@
   :type '(choice (const :tag "Immediate" nil) number)
   :group 'lispm-acp-ui)
 
-(defconst lispm-acp-ui--spinner ["·" "✢" "✳" "✶" "✻" "✽" "✻" "✶" "✳" "✢"]
-  "Frames of the working indicator spinner.")
-
 (defconst lispm-acp-ui--builtin-commands
   '(("mode"    "Switch ACP session mode")
     ("model"   "Switch ACP session model")
@@ -136,6 +144,8 @@
   directory
   mode-id
   model-id
+  (available-modes nil)
+  (available-models nil)
   (items nil)
   (expanded (make-hash-table :test #'equal))
   (busy-since nil)
@@ -181,17 +191,60 @@
   (and (lispm-acp-ui-state-p lispm-acp-ui--state)
        (not (null (lispm-acp-ui-state-permission lispm-acp-ui--state)))))
 
-;;;; Pure formatting & Markdown rendering
+(defun lispm-acp-ui--has-lispm-ui-p ()
+  "Return non-nil when `lispm-ui-controls' is loaded."
+  (and (featurep 'lispm-ui-controls)
+       (fboundp 'lispm-ui-insert-push-button)
+       (fboundp 'lispm-ui-group-edge)))
 
-(defun lispm-acp-ui--width ()
-  "Return column width for rules and header boxes in the current buffer."
+;;;; Pure formatting, Platinum geometry & Markdown
+
+(defun lispm-acp-ui--pixel-width ()
+  "Return target pixel width for Platinum group boxes in the current window."
+  (let* ((win (get-buffer-window (current-buffer) t))
+         (px (if (and win (display-graphic-p))
+                 (- (window-body-width win t) 32)
+               680)))
+    (max 320 (min 920 px))))
+
+(defun lispm-acp-ui--char-width ()
+  "Return column width for plain-text dividers."
   (let ((win (get-buffer-window (current-buffer) t)))
-    (max 40 (min 100 (1- (if win (window-max-chars-per-line win) 80))))))
+    (max 44 (min 100 (1- (if win (window-max-chars-per-line win) 80))))))
 
-(defun lispm-acp-ui--rule (&optional width)
-  "Return a horizontal divider line of WIDTH columns."
-  (propertize (make-string (or width (lispm-acp-ui--width)) ?─)
-              'face 'lispm-acp-ui-dim))
+(defun lispm-acp-ui--group-top (&optional title)
+  "Return a Mac OS 9 engraved group-box top edge with optional TITLE."
+  (if (lispm-acp-ui--has-lispm-ui-p)
+      (lispm-ui-group-edge
+       (if (and (fboundp 'lispm-ui-tty-p) (lispm-ui-tty-p))
+           (lispm-acp-ui--char-width)
+         (lispm-acp-ui--pixel-width))
+       title)
+    (propertize (if title (format "── %s ──" title)
+                  (make-string (lispm-acp-ui--char-width) ?─))
+                'face 'lispm-acp-ui-dim)))
+
+(defun lispm-acp-ui--group-bottom ()
+  "Return a Mac OS 9 engraved group-box bottom edge."
+  (if (lispm-acp-ui--has-lispm-ui-p)
+      (lispm-ui-group-edge
+       (if (and (fboundp 'lispm-ui-tty-p) (lispm-ui-tty-p))
+           (lispm-acp-ui--char-width)
+         (lispm-acp-ui--pixel-width))
+       nil t)
+    (propertize (make-string (lispm-acp-ui--char-width) ?─) 'face 'lispm-acp-ui-dim)))
+
+(defun lispm-acp-ui--badge (label tone &optional dot)
+  "Return a `lispm-ui-badge' for LABEL in TONE with optional DOT."
+  (if (fboundp 'lispm-ui-badge)
+      (lispm-ui-badge label :tone tone :dot dot)
+    (propertize (format "[%s]" label)
+                'face (pcase tone
+                        ('success 'lispm-acp-ui-ok)
+                        ('warning 'lispm-acp-ui-pending)
+                        ('danger 'lispm-acp-ui-error)
+                        ('accent 'lispm-acp-ui-accent)
+                        (_ 'lispm-acp-ui-dim)))))
 
 (defun lispm-acp-ui--indent (text prefix &optional first)
   "Prefix each line of TEXT with PREFIX (or FIRST on line 1)."
@@ -233,91 +286,131 @@
         (push (lispm-acp-ui--render-inline line) out))))
     (string-join (nreverse out) "\n")))
 
-(defun lispm-acp-ui--render-header (st)
-  "Render the session banner for UI state ST."
+;;;; Platinum toolbar & widget insertion (uses lispm-ui directly)
+
+(defun lispm-acp-ui--insert-toolbar (st)
+  "Insert the Mac OS 9 Platinum toolbar for UI state ST at point."
   (let* ((title (or (lispm-acp-ui-state-title st) "ACP"))
          (dir (abbreviate-file-name (or (lispm-acp-ui-state-directory st) default-directory)))
-         (mode (lispm-acp-ui-state-mode-id st))
-         (model (lispm-acp-ui-state-model-id st))
-         (meta (delq nil (list (and mode (format "mode: %s" mode))
-                               (and model (format "model: %s" model))))))
-    (concat (propertize "◈ " 'face 'lispm-acp-ui-accent)
-            (propertize title 'face 'bold)
-            (propertize (format " · %s" dir) 'face 'lispm-acp-ui-dim)
-            (if meta
-                (propertize (format "  [%s]" (string-join meta " · "))
-                            'face 'lispm-acp-ui-dim)
-              "")
-            "\n")))
+         (mode-id (or (lispm-acp-ui-state-mode-id st) "default"))
+         (model-id (or (lispm-acp-ui-state-model-id st) "default"))
+         (status-badge (cond
+                        ((lispm-acp-ui-state-permission st)
+                         (lispm-acp-ui--badge "Permission" 'warning t))
+                        ((lispm-acp-ui-state-busy-since st)
+                         (lispm-acp-ui--badge "Working" 'accent t))
+                        (t
+                         (lispm-acp-ui--badge "Ready" 'success t))))
+         (modes (or (mapcar (lambda (m)
+                              (cons (plist-get m :id)
+                                    (or (plist-get m :name) (plist-get m :id))))
+                            (lispm-acp-ui-state-available-modes st))
+                    (list (cons mode-id mode-id))))
+         (models (or (mapcar (lambda (m)
+                               (let ((id (or (plist-get m :modelId) (plist-get m :id))))
+                                 (cons id (or (plist-get m :name) id))))
+                             (lispm-acp-ui-state-available-models st))
+                     (list (cons model-id model-id)))))
+    (insert "  " (propertize title 'face 'bold)
+            "  " status-badge
+            "  " (propertize dir 'face 'lispm-acp-ui-dim)
+            "\n  ")
+    (if (lispm-acp-ui--has-lispm-ui-p)
+        (progn
+          (lispm-ui-insert-popup-button
+           (format "Mode: %s" mode-id)
+           modes
+           (lambda (val)
+             (when-let* ((fn (lispm-acp-ui-state-on-set-mode st)))
+               (funcall fn val)))
+           :current mode-id
+           :help "Switch ACP session mode")
+          (insert " ")
+          (lispm-ui-insert-popup-button
+           (format "Model: %s" model-id)
+           models
+           (lambda (val)
+             (when-let* ((fn (lispm-acp-ui-state-on-set-model st)))
+               (funcall fn val)))
+           :current model-id
+           :help "Switch ACP session model")
+          (insert "  ")
+          (when (fboundp 'lispm-ui-insert-bevel-button)
+            (lispm-ui-insert-bevel-button
+             "Interrupt"
+             (lambda () (lispm-acp-ui-cancel))
+             :disabled (null (lispm-acp-ui-state-busy-since st))
+             :help "Interrupt active ACP turn (C-c C-c)")
+            (insert " ")
+            (lispm-ui-insert-bevel-button
+             "Clear"
+             (lambda () (lispm-acp-ui--run-slash-command "clear" ""))
+             :help "Clear displayed transcript")))
+      (insert (propertize (format "[Mode: %s] [Model: %s]" mode-id model-id)
+                          'face 'lispm-acp-ui-dim)))
+    (insert "\n" (lispm-acp-ui--group-bottom) "\n")))
 
-(defun lispm-acp-ui--render-collapsible (key header body face expanded-p)
-  "Render a collapsible item with KEY, HEADER, BODY, FACE, and EXPANDED-P."
-  (let* ((trimmed (string-trim (or body "")))
+(defun lispm-acp-ui--insert-collapsible (key title badge body face expanded-p)
+  "Insert a Platinum group-boxed collapsible item with KEY, TITLE, and BADGE.
+BODY is styled with FACE and shown in full when EXPANDED-P is non-nil."
+  (let* ((start (point))
+         (trimmed (string-trim (or body "")))
          (lines (unless (string-empty-p trimmed) (split-string trimmed "\n")))
          (total (length lines))
+         (disclosure (if expanded-p "▾ " "▸ "))
          (preview (when lines
                     (if (or expanded-p (<= total lispm-acp-ui-preview-lines))
                         trimmed
                       (concat (string-join (seq-take lines lispm-acp-ui-preview-lines) "\n")
                               (format "\n… (%d more lines · TAB to expand)"
-                                      (- total lispm-acp-ui-preview-lines))))))
-         (block (concat header
-                        (when preview
-                          (concat "\n"
-                                  (lispm-acp-ui--indent
-                                   (propertize preview 'face face)
-                                   "     " "  ⎿  "))))))
-    (propertize block 'lispm-acp-item-key key)))
+                                      (- total lispm-acp-ui-preview-lines)))))))
+    (insert (lispm-acp-ui--group-top (concat disclosure title)) "\n")
+    (when badge
+      (insert "  " badge "\n"))
+    (when preview
+      (insert (lispm-acp-ui--indent (propertize preview 'face face) "  ") "\n"))
+    (insert (lispm-acp-ui--group-bottom))
+    (put-text-property start (point) 'lispm-acp-item-key key)))
 
-(defun lispm-acp-ui--tool-dot (status)
-  "Return a status-colored bullet for tool STATUS string."
-  (let ((face (cond
-               ((member status '("completed" "done")) 'lispm-acp-ui-ok)
-               ((member status '("failed" "cancelled" "error")) 'lispm-acp-ui-error)
-               (t 'lispm-acp-ui-pending))))
-    (propertize "⏺ " 'face face)))
-
-(defun lispm-acp-ui--render-item (st item)
-  "Render a single transcript ITEM for state ST into a propertized string."
+(defun lispm-acp-ui--insert-item (st item)
+  "Insert one rendered transcript ITEM for state ST at point."
   (let* ((kind (plist-get item :kind))
          (key (plist-get item :key))
          (expanded-p (and key (gethash key (lispm-acp-ui-state-expanded st)))))
     (pcase kind
       ('user
-       (lispm-acp-ui--indent
-        (propertize (or (plist-get item :text) "") 'face 'lispm-acp-ui-user)
-        (make-string (string-width lispm-acp-ui-prompt) ?\s)
-        (propertize lispm-acp-ui-prompt 'face 'lispm-acp-ui-accent)))
+       (insert (lispm-acp-ui--indent
+                (propertize (or (plist-get item :text) "") 'face 'lispm-acp-ui-user)
+                (make-string (+ 2 (string-width lispm-acp-ui-prompt)) ?\s)
+                (concat "  " (propertize lispm-acp-ui-prompt 'face 'lispm-acp-ui-accent)))))
       ('text
-       (lispm-acp-ui--indent
-        (lispm-acp-ui--render-markdown (or (plist-get item :text) ""))
-        "  "
-        (propertize "⏺ " 'face 'lispm-acp-ui-accent)))
+       (insert (lispm-acp-ui--indent
+                (lispm-acp-ui--render-markdown (or (plist-get item :text) ""))
+                "  ")))
       ('thought
        (let* ((text (string-trim (or (plist-get item :text) "")))
-              (first-line (car (split-string text "\n")))
-              (label (if expanded-p
-                         (propertize "✻ Thinking" 'face 'lispm-acp-ui-thought)
-                       (propertize (format "✻ Thinking: %s"
-                                           (truncate-string-to-width first-line 60 nil nil "…"))
-                                   'face 'lispm-acp-ui-thought))))
-         (if expanded-p
-             (lispm-acp-ui--render-collapsible key label text 'lispm-acp-ui-thought t)
-           (propertize label 'lispm-acp-item-key key))))
+              (first (truncate-string-to-width (car (split-string text "\n")) 64 nil nil "…")))
+         (lispm-acp-ui--insert-collapsible
+          key
+          (if expanded-p "Thinking" (format "Thinking: %s" first))
+          nil
+          (if expanded-p text "")
+          'lispm-acp-ui-thought
+          expanded-p)))
       ('tool
-       (let* ((title (or (plist-get item :title) "tool"))
+       (let* ((title (or (plist-get item :title) "Tool"))
               (status (or (plist-get item :status) "in_progress"))
               (input (plist-get item :input))
               (output (plist-get item :text))
-              (header (concat (lispm-acp-ui--tool-dot status)
-                              (propertize title 'face 'lispm-acp-ui-tool)
-                              (when (and (stringp input) (not (string-empty-p input)))
-                                (propertize (format " (%s)" input) 'face 'lispm-acp-ui-dim)))))
-         (lispm-acp-ui--render-collapsible
-          key header output
-          (if (member status '("failed" "cancelled" "error"))
-              'lispm-acp-ui-error
-            'lispm-acp-ui-dim)
+              (tone (cond ((member status '("completed" "done")) 'success)
+                          ((member status '("failed" "cancelled" "error")) 'danger)
+                          (t 'warning)))
+              (badge (concat (lispm-acp-ui--badge (capitalize status) tone t)
+                             (when (and (stringp input) (not (string-empty-p input)))
+                               (propertize (format "  %s" input) 'face 'lispm-acp-ui-dim)))))
+         (lispm-acp-ui--insert-collapsible
+          key title badge output
+          (if (eq tone 'danger) 'lispm-acp-ui-error 'lispm-acp-ui-dim)
           expanded-p)))
       ('plan
        (let* ((entries (plist-get item :entries))
@@ -327,56 +420,60 @@
                                (or (plist-get e :status) "pending")
                                (or (plist-get e :content) "")))
                      entries "\n")))
-         (concat (propertize "⏺ " 'face 'lispm-acp-ui-accent)
-                 (propertize "Plan" 'face 'lispm-acp-ui-tool)
-                 (when (not (string-empty-p body))
-                   (concat "\n" (lispm-acp-ui--indent
-                                 (propertize body 'face 'lispm-acp-ui-dim)
-                                 "     " "  ⎿  "))))))
+         (insert (lispm-acp-ui--group-top "Plan") "\n"
+                 (lispm-acp-ui--indent (propertize body 'face 'lispm-acp-ui-dim) "  ") "\n"
+                 (lispm-acp-ui--group-bottom))))
       ('note
        (let ((face (pcase (plist-get item :level)
                      ('error 'lispm-acp-ui-error)
                      ('warning 'lispm-acp-ui-pending)
                      ('accent 'lispm-acp-ui-accent)
                      (_ 'lispm-acp-ui-dim))))
-         (propertize (or (plist-get item :text) "") 'face face)))
-      (_ ""))))
+         (insert "  " (propertize (or (plist-get item :text) "") 'face face)))))))
 
-(defun lispm-acp-ui--render-status (st)
-  "Render the working spinner or pending permission card for state ST."
-  (let ((parts nil))
-    (when-let* ((since (lispm-acp-ui-state-busy-since st)))
-      (let ((frame (aref lispm-acp-ui--spinner
-                         (mod (lispm-acp-ui-state-spinner-index st)
-                              (length lispm-acp-ui--spinner))))
-            (secs (max 0 (floor (- (float-time) since)))))
-        (push (concat (propertize (format "%s Working…" frame) 'face 'lispm-acp-ui-accent)
-                      (propertize (format " (%ds · C-c C-c to interrupt)" secs)
-                                  'face 'lispm-acp-ui-dim))
-              parts)))
-    (when-let* ((perm (lispm-acp-ui-state-permission st)))
-      (let* ((title (or (plist-get perm :title) "Tool action"))
-             (options (or (plist-get perm :options)
-                          '((:optionId "allow" :name "Allow" :kind "allow_once")
-                            (:optionId "deny" :name "Deny" :kind "reject_once"))))
-             (choice (min (lispm-acp-ui-state-perm-choice st)
-                          (max 0 (1- (length options)))))
-             (opt-lines
-              (cl-loop for opt in options
-                       for idx from 0
-                       for label = (format "%d. %s" (1+ idx)
-                                           (or (plist-get opt :name)
-                                               (plist-get opt :kind)
-                                               (plist-get opt :optionId)))
-                       collect (if (= idx choice)
-                                   (propertize (concat "  ❯ " label) 'face 'lispm-acp-ui-accent)
-                                 (propertize (concat "    " label) 'face 'lispm-acp-ui-dim)))))
-        (push (concat (propertize (format "⚠ Permission required: %s" title)
-                                  'face 'lispm-acp-ui-pending)
-                      "\n" (string-join opt-lines "\n"))
-              parts)))
-    (when parts
-      (string-join (nreverse parts) "\n"))))
+(defun lispm-acp-ui--insert-status (st)
+  "Insert the working spinner and inline Platinum permission dialog for ST."
+  (when-let* ((since (lispm-acp-ui-state-busy-since st)))
+    (let* ((secs (max 0 (floor (- (float-time) since))))
+           (label (format "Working… (%ds · C-c C-c to interrupt)" secs))
+           (spinner (if (fboundp 'lispm-ui-spinner-frame)
+                        (lispm-ui-spinner-frame (lispm-acp-ui-state-spinner-index st)
+                                                label 'accent)
+                      (propertize (concat "✻ " label) 'face 'lispm-acp-ui-accent))))
+      (insert "\n  " spinner "\n")))
+  (when-let* ((perm (lispm-acp-ui-state-permission st)))
+    (let* ((title (or (plist-get perm :title) "Tool action"))
+           (options (or (plist-get perm :options)
+                        '((:optionId "allow" :name "Allow once" :kind "allow_once")
+                          (:optionId "deny" :name "Reject" :kind "reject_once"))))
+           (choice (min (lispm-acp-ui-state-perm-choice st)
+                        (max 0 (1- (length options))))))
+      (insert "\n" (lispm-acp-ui--group-top "Permission Required") "\n"
+              "  " (lispm-acp-ui--badge "Action" 'warning t)
+              "  " (propertize title 'face 'bold) "\n\n  ")
+      (if (lispm-acp-ui--has-lispm-ui-p)
+          (cl-loop for opt in options
+                   for idx from 0
+                   for label = (or (plist-get opt :name)
+                                   (plist-get opt :kind)
+                                   (plist-get opt :optionId))
+                   do (let ((i idx))
+                        (lispm-ui-insert-push-button
+                         label
+                         (lambda () (lispm-acp-ui--choose-permission i))
+                         :default (= idx choice)
+                         :help (format "Press %d or click to choose %s" (1+ idx) label))
+                        (insert "  ")))
+        (cl-loop for opt in options
+                 for idx from 0
+                 for label = (format "%d. %s" (1+ idx)
+                                     (or (plist-get opt :name) (plist-get opt :optionId)))
+                 do (insert (propertize label
+                                        'face (if (= idx choice)
+                                                  'lispm-acp-ui-accent
+                                                'lispm-acp-ui-dim))
+                            "  ")))
+      (insert "\n" (lispm-acp-ui--group-bottom) "\n"))))
 
 ;;;; Slash-command menu & footer
 
@@ -448,13 +545,13 @@
                     (line (concat "/" name (make-string (max 1 (- width (string-width name))) ?\s)
                                   doc)))
          (if (= idx chosen)
-             (propertize (concat "❯ " line) 'face 'lispm-acp-ui-accent)
-           (concat "  " (propertize line 'face 'lispm-acp-ui-dim)))))
+             (propertize (concat "  ❯ " line) 'face 'lispm-acp-ui-accent)
+           (concat "    " (propertize line 'face 'lispm-acp-ui-dim)))))
      (number-sequence start end)
      "\n")))
 
 (defun lispm-acp-ui--update-footer (&rest changed)
-  "Update the bottom rule, placeholder, hints, or slash-command menu overlay.
+  "Update the bottom Platinum rule, placeholder, hints, or slash menu overlay.
 When CHANGED is non-nil (such as from `after-change-functions'), reset
 the active slash-menu selection to the first item."
   (when-let* ((st lispm-acp-ui--state)
@@ -466,13 +563,13 @@ the active slash-menu selection to the first item."
       (let* ((menu (lispm-acp-ui--menu))
              (empty-p (string-empty-p (lispm-acp-ui-input)))
              (hint (if (display-graphic-p)
-                       "  / for commands · RET send · S-RET newline · TAB expand · C-c C-c interrupt"
-                     "  / for commands · RET send · C-j newline · TAB expand · C-c C-c interrupt"))
+                       "  / commands · RET send · S-RET newline · TAB expand · C-c C-c interrupt"
+                     "  / commands · RET send · C-j newline · TAB expand · C-c C-c interrupt"))
              (placeholder
               (if empty-p
                   (propertize
                    (if (lispm-acp-ui-prompting-p)
-                       "Choose above with 1..9 or C-c C-a / C-c C-d"
+                       "Click a button above, press 1..4, or C-c C-a / C-c C-d"
                      "Ask anything, or type / for commands")
                    'face 'lispm-acp-ui-dim)
                 ""))
@@ -480,13 +577,15 @@ the active slash-menu selection to the first item."
                         (lispm-acp-ui--menu-lines menu (lispm-acp-ui-state-menu-choice st))
                       (propertize hint 'face 'lispm-acp-ui-dim))))
         (move-overlay ov (point-max) (point-max))
-        (overlay-put ov 'after-string
-                     (concat placeholder "\n" (lispm-acp-ui--rule) "\n" below))))))
+        (let ((str (concat placeholder "\n" (lispm-acp-ui--group-bottom) "\n" below)))
+          (when (> (length str) 0)
+            (put-text-property 0 1 'cursor t str))
+          (overlay-put ov 'after-string str))))))
 
 ;;;; Coalesced redraw & spinner
 
 (defun lispm-acp-ui-redraw (buffer)
-  "Redraw the read-only transcript area of ACP chat BUFFER."
+  "Redraw the read-only Platinum toolbar and transcript area of BUFFER."
   (when (lispm-acp-ui-buffer-p buffer)
     (with-current-buffer buffer
       (let ((st lispm-acp-ui--state))
@@ -500,24 +599,20 @@ the active slash-menu selection to the first item."
                (old-input-start (marker-position (lispm-acp-ui-state-input-start st)))
                (was-in-input (>= (point) old-input-start))
                (input-offset (- (point) old-input-start))
-               (old-point (point))
-               (rendered-items (delq nil (mapcar (lambda (it)
-                                                   (let ((s (lispm-acp-ui--render-item st it)))
-                                                     (unless (string-empty-p s) s)))
-                                                 (lispm-acp-ui-state-items st))))
-               (status (lispm-acp-ui--render-status st))
-               (body (concat (lispm-acp-ui--render-header st)
-                             (when rendered-items
-                               (concat "\n" (string-join rendered-items "\n\n") "\n"))
-                             (when status (concat "\n" status "\n"))
-                             "\n" (lispm-acp-ui--rule) "\n")))
+               (old-point (point)))
           (delete-region (point-min) old-start)
           (goto-char (point-min))
-          (insert body)
+          (lispm-acp-ui--insert-toolbar st)
+          (dolist (item (lispm-acp-ui-state-items st))
+            (insert "\n")
+            (lispm-acp-ui--insert-item st item)
+            (insert "\n"))
+          (lispm-acp-ui--insert-status st)
+          (insert "\n" (lispm-acp-ui--group-top "Prompt") "\n")
           (add-text-properties (point-min) (point)
                                '(read-only t front-sticky (read-only) rear-nonsticky (read-only)))
           (set-marker (lispm-acp-ui-state-prompt-start st) (point))
-          (let ((prompt-len (length lispm-acp-ui-prompt)))
+          (let ((prompt-len (+ 2 (length lispm-acp-ui-prompt))))
             (set-marker (lispm-acp-ui-state-input-start st)
                         (min (point-max) (+ (point) prompt-len))))
           (if was-in-input
@@ -546,8 +641,7 @@ the active slash-menu selection to the first item."
 
 (defun lispm-acp-ui--tick-spinner (buffer)
   "Advance spinner animation in BUFFER while busy."
-  (if (not (lispm-acp-ui-buffer-p buffer))
-      nil
+  (when (lispm-acp-ui-buffer-p buffer)
     (let ((st (buffer-local-value 'lispm-acp-ui--state buffer)))
       (if (lispm-acp-ui-state-busy-since st)
           (progn
@@ -778,20 +872,23 @@ the active slash-menu selection to the first item."
   "4" #'lispm-acp-ui-digit-choice)
 
 (define-derived-mode lispm-acp-ui-mode text-mode "LispM-ACP"
-  "Major mode for interacting with an ACP coding agent in chat layout."
+  "Major mode for interacting with an ACP coding agent in Mac OS 9 Platinum UI."
   (setq-local truncate-lines nil)
   (setq-local word-wrap t)
+  (when (fboundp 'lispm-ui-palette-update)
+    (lispm-ui-palette-update))
   (add-hook 'after-change-functions #'lispm-acp-ui--update-footer nil t))
 
 ;;;; Public event-push & lifecycle API
 
 (cl-defun lispm-acp-ui-init (buffer &key title directory mode-id model-id
+                                    available-modes available-models
                                     on-submit on-cancel on-permission
                                     on-set-mode on-set-model)
-  "Initialize BUFFER with the ACP chat UI and return BUFFER.
-TITLE, DIRECTORY, MODE-ID, and MODEL-ID populate the header.  ON-SUBMIT,
-ON-CANCEL, ON-PERMISSION, ON-SET-MODE, and ON-SET-MODEL wire interactive
-actions to the caller's ACP session."
+  "Initialize BUFFER with the Mac OS 9 Platinum ACP chat UI and return BUFFER.
+TITLE, DIRECTORY, MODE-ID, MODEL-ID, AVAILABLE-MODES, and AVAILABLE-MODELS
+populate the Platinum toolbar.  ON-SUBMIT, ON-CANCEL, ON-PERMISSION,
+ON-SET-MODE, and ON-SET-MODEL wire interactive actions."
   (with-current-buffer buffer
     (unless (derived-mode-p 'lispm-acp-ui-mode)
       (lispm-acp-ui-mode))
@@ -799,12 +896,17 @@ actions to the caller's ACP session."
           (inhibit-modification-hooks t))
       (erase-buffer)
       (let* ((prompt-mark (copy-marker (point-min)))
-             (prompt-str (propertize lispm-acp-ui-prompt
-                                     'face 'lispm-acp-ui-accent
-                                     'read-only t
-                                     'front-sticky '(read-only)
-                                     'rear-nonsticky '(read-only face)))
-             (_ (insert prompt-str))
+             (prompt-str (concat "  "
+                                 (propertize lispm-acp-ui-prompt
+                                             'face 'lispm-acp-ui-accent
+                                             'read-only t
+                                             'front-sticky '(read-only)
+                                             'rear-nonsticky '(read-only face))))
+             (_ (progn
+                  (insert prompt-str)
+                  (put-text-property prompt-mark (point) 'read-only t)
+                  (put-text-property prompt-mark (point) 'front-sticky '(read-only))
+                  (put-text-property prompt-mark (point) 'rear-nonsticky '(read-only face))))
              (input-mark (copy-marker (point)))
              (ov (make-overlay (point-max) (point-max) nil t t))
              (st (lispm-acp-ui-state--make
@@ -812,6 +914,8 @@ actions to the caller's ACP session."
                   :directory (or directory default-directory)
                   :mode-id mode-id
                   :model-id model-id
+                  :available-modes available-modes
+                  :available-models available-models
                   :prompt-start prompt-mark
                   :input-start input-mark
                   :footer-overlay ov
@@ -941,13 +1045,20 @@ immediately when IMMEDIATE is non-nil."
             (lispm-acp-ui-state-perm-choice st) 0)
       (lispm-acp-ui--schedule-redraw buffer t))))
 
-(cl-defun lispm-acp-ui-set-metadata (buffer &key mode-id model-id available-commands)
-  "Update header metadata and available slash commands in BUFFER.
-MODE-ID, MODEL-ID, and AVAILABLE-COMMANDS update the corresponding slots."
+(cl-defun lispm-acp-ui-set-metadata (buffer &key mode-id model-id
+                                            available-modes available-models
+                                            available-commands)
+  "Update toolbar metadata and available commands in BUFFER.
+MODE-ID, MODEL-ID, AVAILABLE-MODES, AVAILABLE-MODELS, and
+AVAILABLE-COMMANDS update the corresponding slots."
   (when (lispm-acp-ui-buffer-p buffer)
     (let ((st (buffer-local-value 'lispm-acp-ui--state buffer)))
       (when mode-id (setf (lispm-acp-ui-state-mode-id st) mode-id))
       (when model-id (setf (lispm-acp-ui-state-model-id st) model-id))
+      (when available-modes
+        (setf (lispm-acp-ui-state-available-modes st) available-modes))
+      (when available-models
+        (setf (lispm-acp-ui-state-available-models st) available-models))
       (when available-commands
         (setf (lispm-acp-ui-state-available-commands st) available-commands))
       (lispm-acp-ui--schedule-redraw buffer t))))

@@ -591,7 +591,9 @@ Pass MCP-SPECS, record STARTED, and resume RESUME-SESSION-ID when non-nil."
                 (lispm-acp-ui-set-metadata
                  buffer
                  :mode-id (lispm-acp-client-current-mode-id client)
-                 :model-id (lispm-acp-client-current-model-id client))
+                 :model-id (lispm-acp-client-current-model-id client)
+                 :available-modes (plist-get (lispm-acp-client-modes client) :availableModes)
+                 :available-models (plist-get (lispm-acp-client-models client) :availableModels))
                 (lispm-acp-store-upsert
                  agent sid dir
                  (format "%s · %s" name

@@ -180,7 +180,6 @@
           (let ((content (buffer-string)))
             (should (string-match-p "Gemini CLI (ACP)" content))
             (should (string-match-p "λ >> explain this" content))
-            (should (string-match-p "Read(a.el)" content))
             (should (string-match-p "TAB to expand" content))
             (should (string-match-p "Hello world code" content)))
           ;; Submit composer text records history and invokes on-submit.
@@ -204,7 +203,7 @@
            buf '(:title "Run ls"
                  :options ((:optionId "opt-allow" :name "Allow once" :kind "allow_once")
                            (:optionId "opt-deny" :name "Reject" :kind "reject_once"))))
-          (should (string-match-p "Permission required: Run ls" (buffer-string)))
+          (should (string-match-p "Run ls" (buffer-string)))
           (lispm-acp-ui--choose-permission 1)
           (should (equal perm-choice '(nil . "opt-deny"))))
       (lispm-acp-ui-cleanup buf)
