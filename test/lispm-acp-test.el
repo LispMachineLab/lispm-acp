@@ -17,6 +17,7 @@
 (require 'lispm-acp-terminal)
 (require 'lispm-acp-adapters)
 (require 'lispm-acp-store)
+(require 'lispm-acp-ui)
 
 (defconst lispm-acp-test--server
   (expand-file-name "fake_acp_server.py"
@@ -147,6 +148,67 @@
      (lispm-acp-start "definitely-nonexistent-acp-binary-xyz"
                       :directory temporary-file-directory))
     (should (= (length (buffer-list)) before))))
+
+;;;; Chat UI tests
+
+(ert-deftest lispm-acp-test-ui-layout-composer-slash-menu-and-permissions ()
+  "Chat UI renders LispM layout, preserves draft on redraw, runs slash commands, and resolves permissions."
+  (let ((buf (generate-new-buffer " *lispm-acp-ui-test*"))
+        (submitted nil)
+        (mode-arg nil)
+        (perm-choice nil)
+        (lispm-acp-ui-render-interval nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (lispm-acp-ui-init
+           buf
+           :title "Gemini CLI (ACP)"
+           :directory temporary-file-directory
+           :mode-id "code"
+           :model-id "gemini-2.5"
+           :on-submit (lambda (txt) (push txt submitted))
+           :on-set-mode (lambda (m) (setq mode-arg (or m 'prompt)))
+           :on-permission (lambda (allow opt) (setq perm-choice (cons allow opt))))
+          ;; Type an unsent draft in the composer, then stream transcript updates.
+          (lispm-acp-ui-insert-input "draft text")
+          (lispm-acp-ui-push-user buf "explain this")
+          (lispm-acp-ui-append-thought buf "line1\nline2")
+          (lispm-acp-ui-upsert-tool buf "t1" "Read(a.el)" "completed" "a.el" "l1\nl2\nl3\nl4\nl5")
+          (lispm-acp-ui-append-text buf "Hello **world** `code`")
+          ;; Draft must survive transcript redraws intact.
+          (should (equal (lispm-acp-ui-input) "draft text"))
+          (let ((content (buffer-string)))
+            (should (string-match-p "Gemini CLI (ACP)" content))
+            (should (string-match-p "λ >> explain this" content))
+            (should (string-match-p "Read(a.el)" content))
+            (should (string-match-p "TAB to expand" content))
+            (should (string-match-p "Hello world code" content)))
+          ;; Submit composer text records history and invokes on-submit.
+          (lispm-acp-ui-set-input "hello agent")
+          (lispm-acp-ui-submit)
+          (should (equal (car submitted) "hello agent"))
+          (should (equal (lispm-acp-ui-input) ""))
+          ;; History navigation restores previous message and draft.
+          (lispm-acp-ui-set-input "wip")
+          (lispm-acp-ui-history-prev)
+          (should (equal (lispm-acp-ui-input) "hello agent"))
+          (lispm-acp-ui-history-next)
+          (should (equal (lispm-acp-ui-input) "wip"))
+          ;; Slash menu filters /mo and dispatches /mode.
+          (lispm-acp-ui-set-input "/mode")
+          (should (assoc "mode" (lispm-acp-ui--menu)))
+          (lispm-acp-ui-submit)
+          (should (eq mode-arg 'prompt))
+          ;; Inline permission prompt renders and resolves via choice index.
+          (lispm-acp-ui-set-permission
+           buf '(:title "Run ls"
+                 :options ((:optionId "opt-allow" :name "Allow once" :kind "allow_once")
+                           (:optionId "opt-deny" :name "Reject" :kind "reject_once"))))
+          (should (string-match-p "Permission required: Run ls" (buffer-string)))
+          (lispm-acp-ui--choose-permission 1)
+          (should (equal perm-choice '(nil . "opt-deny"))))
+      (lispm-acp-ui-cleanup buf)
+      (when (buffer-live-p buf) (kill-buffer buf)))))
 
 ;;;; Standalone client + terminal + auth + mode/model + session/list tests
 
