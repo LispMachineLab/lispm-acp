@@ -480,6 +480,80 @@
             (should (string-match-p "killed" queued-reply)))
         (when (buffer-live-p buf) (kill-buffer buf))
         (lispm-acp-store-clear)
+        (delete-directory dir t))))
+
+  (ert-deftest lispm-acp-test-agents-remote-cwd-option ()
+    "`:cwd' overrides session/new and session/load cwd without affecting sessionId or store."
+    (should (equal (lispm-acp--normalize-cwd "/home/remote/proj/") "/home/remote/proj"))
+    (should (equal (lispm-acp--normalize-cwd "/") "/"))
+    (let* ((dir (file-name-as-directory (make-temp-file "lispm-acp-rcwd-" t)))
+           (lispm-acp-store-file (expand-file-name "sessions.eld" dir))
+           (lispm-agents-defined (copy-sequence lispm-agents-defined))
+           (calls nil)
+           (client (lispm-acp-client--make))
+           (buf (generate-new-buffer " *lispm-acp-rcwd-test*")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'lispm-acp-session-new)
+                     (lambda (_client cwd _mcp on-ready _on-err)
+                       (push (list :op 'new :cwd cwd) calls)
+                       (funcall on-ready (list :sessionId "sess-new-1"))))
+                    ((symbol-function 'lispm-acp-session-load)
+                     (lambda (_client sid cwd _mcp on-ready _on-err)
+                       (push (list :op 'load :sid sid :cwd cwd) calls)
+                       (funcall on-ready (list :sessionId sid))))
+                    ((symbol-function 'lispm-acp-ui-set-metadata) #'ignore)
+                    ((symbol-function 'lispm-emit-change) #'ignore)
+                    ((symbol-function 'lispm-acp-agents--drain-queue) #'ignore))
+            (lispm-acp-store-clear)
+            ;; 1. String :cwd
+            (lispm-acp-agents-define 'test-remote-str
+                                     :name "Remote Hermes"
+                                     :program "ssh"
+                                     :cwd "/home/ubuntu/workspace/"
+                                     :mcp nil :fs nil :terminal nil)
+            (let* ((cfg (gethash 'test-remote-str lispm-acp-agents--configs))
+                   (sess (lispm-acp-agents-session--make
+                          :agent 'test-remote-str :config cfg :directory dir :client client)))
+              (lispm-acp-agents--open-session buf sess nil 1.0 nil)
+              (should (equal (car calls) '(:op new :cwd "/home/ubuntu/workspace/")))
+              (lispm-acp-agents--open-session buf sess nil 2.0 "sess-existing-9")
+              (should (equal (car calls)
+                             '(:op load :sid "sess-existing-9" :cwd "/home/ubuntu/workspace/")))
+              ;; Persistent store still records local dir so :resume spawns ssh locally.
+              (let ((stored (car (lispm-acp-store-sessions 'test-remote-str))))
+                (should (equal (plist-get stored :cwd) dir))))
+            ;; 2. Function :cwd
+            (lispm-acp-agents-define 'test-remote-fn
+                                     :name "Remote Fn"
+                                     :program "ssh"
+                                     :cwd (lambda (local)
+                                            (concat "/srv/work/"
+                                                    (file-name-nondirectory
+                                                     (directory-file-name local))))
+                                     :mcp nil :fs nil :terminal nil)
+            (let* ((cfg (gethash 'test-remote-fn lispm-acp-agents--configs))
+                   (sess (lispm-acp-agents-session--make
+                          :agent 'test-remote-fn :config cfg :directory dir :client client))
+                   (expected (concat "/srv/work/"
+                                     (file-name-nondirectory (directory-file-name dir)))))
+              (lispm-acp-agents--open-session buf sess nil 3.0 nil)
+              (should (equal (car calls) (list :op 'new :cwd expected)))
+              (lispm-acp-agents--open-session buf sess nil 4.0 "sess-fn-2")
+              (should (equal (car calls)
+                             (list :op 'load :sid "sess-fn-2" :cwd expected))))
+            ;; 3. Function returning nil falls back to local dir
+            (lispm-acp-agents-define 'test-remote-fallback
+                                     :name "Remote Fallback"
+                                     :program "ssh"
+                                     :cwd (lambda (_local) nil)
+                                     :mcp nil :fs nil :terminal nil)
+            (let* ((cfg (gethash 'test-remote-fallback lispm-acp-agents--configs))
+                   (sess (lispm-acp-agents-session--make
+                          :agent 'test-remote-fallback :config cfg :directory dir :client client)))
+              (lispm-acp-agents--open-session buf sess nil 5.0 nil)
+              (should (equal (car calls) (list :op 'new :cwd dir)))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (lispm-acp-store-clear)
         (delete-directory dir t)))))
 
 (provide 'lispm-acp-test)
