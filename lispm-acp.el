@@ -716,6 +716,12 @@ Optional TIMEOUT sets the request timeout in seconds."
   (let ((params (append `((methodId . ,method-id)) extra-params)))
     (lispm-acp-request client "authenticate" params on-ready on-error timeout)))
 
+(defun lispm-acp--normalize-cwd (cwd)
+  "Normalize CWD for ACP `session/*' requests without mangling remote paths."
+  (if (and (stringp cwd) (string-prefix-p "/" cwd))
+      (if (string= cwd "/") "/" (string-trim-right cwd "/+"))
+    (directory-file-name (expand-file-name cwd))))
+
 (defun lispm-acp-session-new (client cwd &optional mcp-servers on-session on-error timeout)
   "Create a new ACP session on CLIENT in working directory CWD.
 MCP-SERVERS is a list of server alists built by `lispm-acp-mcp-server-spec'.
@@ -723,7 +729,7 @@ Call ON-SESSION with the session result plist when ready, or ON-ERROR.
 Optional TIMEOUT sets the request timeout in seconds."
   (lispm-acp-request
    client "session/new"
-   `((cwd . ,(directory-file-name (expand-file-name cwd)))
+   `((cwd . ,(lispm-acp--normalize-cwd cwd))
      (mcpServers . ,(vconcat (or mcp-servers nil))))
    (lambda (result)
      (lispm-acp--record-session-metadata client result)
@@ -738,7 +744,7 @@ Optional TIMEOUT sets the request timeout in seconds."
   (lispm-acp-request
    client "session/load"
    `((sessionId . ,session-id)
-     (cwd . ,(directory-file-name (expand-file-name cwd)))
+     (cwd . ,(lispm-acp--normalize-cwd cwd))
      (mcpServers . ,(vconcat (or mcp-servers nil))))
    (lambda (result)
      (lispm-acp--record-session-metadata client result session-id)
@@ -752,7 +758,7 @@ Optional CWD filters by working directory and CURSOR requests the next page.
 Call ON-RESULT with the response plist or ON-ERROR on failure.
 Optional TIMEOUT sets the request timeout in seconds."
   (let ((params (append (when cwd
-                          `((cwd . ,(directory-file-name (expand-file-name cwd)))))
+                          `((cwd . ,(lispm-acp--normalize-cwd cwd))))
                         (when cursor
                           `((cursor . ,cursor))))))
     (lispm-acp-request client "session/list"

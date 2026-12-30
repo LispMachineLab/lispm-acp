@@ -580,13 +580,29 @@ non-nil, call it with the agent's final reply text once the turn ends."
     (lispm-agents-context-release buffer)
     (lispm-emit-change buffer '(agents status))))
 
+(defun lispm-acp-agents--session-cwd (config local-dir)
+  "Resolve the ACP `cwd' for CONFIG given LOCAL-DIR.
+When CONFIG's `:cwd' is a non-empty string, return it verbatim; when it is
+a function, call it with LOCAL-DIR and fall back to LOCAL-DIR if nil."
+  (let ((opt (plist-get config :cwd)))
+    (cond
+     ((and (stringp opt) (not (string-empty-p opt))) opt)
+     ((functionp opt)
+      (let ((mapped (funcall opt local-dir)))
+        (if (and (stringp mapped) (not (string-empty-p mapped)))
+            mapped
+          local-dir)))
+     (t local-dir))))
+
 (defun lispm-acp-agents--open-session (buffer sess mcp-specs started resume-session-id)
   "Open or load the ACP session for SESS in BUFFER.
 Pass MCP-SPECS, record STARTED, and resume RESUME-SESSION-ID when non-nil."
   (let* ((client (lispm-acp-agents-session-client sess))
          (agent (lispm-acp-agents-session-agent sess))
+         (config (lispm-acp-agents-session-config sess))
          (dir (lispm-acp-agents-session-directory sess))
-         (name (or (plist-get (lispm-acp-agents-session-config sess) :name)
+         (session-cwd (lispm-acp-agents--session-cwd config dir))
+         (name (or (plist-get config :name)
                    (symbol-name agent)))
          (on-ready
           (lambda (res)
@@ -614,8 +630,8 @@ Pass MCP-SPECS, record STARTED, and resume RESUME-SESSION-ID when non-nil."
              (format "ACP session error: %s" (or (plist-get err :message) err))
              'error t))))
     (if resume-session-id
-        (lispm-acp-session-load client resume-session-id dir mcp-specs on-ready on-err)
-      (lispm-acp-session-new client dir mcp-specs on-ready on-err))))
+        (lispm-acp-session-load client resume-session-id session-cwd mcp-specs on-ready on-err)
+      (lispm-acp-session-new client session-cwd mcp-specs on-ready on-err))))
 
 (defun lispm-acp-agents--handshake (buffer sess mcp-specs started resume-session-id)
   "Run ACP `initialize', optional `authenticate', and session open for SESS.
@@ -755,22 +771,26 @@ When RESUME-SESSION-ID is non-nil, call `session/load' instead of
 
 (cl-defun lispm-acp-agents-define (agent &key name program args key icon text-icon
                                          built-in command transport auth-method
-                                         auth-params notification-adapter
+                                         auth-params notification-adapter cwd
                                          (mcp t) (fs t) (terminal t))
   "Register AGENT as an ACP-backed coding agent with `lispm-agents-define'.
 NAME is its display name; PROGRAM and ARGS launch the ACP server.  KEY,
 ICON, TEXT-ICON, BUILT-IN, and COMMAND pass through to `lispm-agents-define'.
 Optional TRANSPORT overrides stdio spawning; AUTH-METHOD and AUTH-PARAMS
 trigger `authenticate' after `initialize'; NOTIFICATION-ADAPTER normalizes
-vendor `session/update' quirks.  MCP, FS, and TERMINAL control per-session
-HTTP MCP injection, scoped `fs/*', and scoped `terminal/*' support."
+vendor `session/update' quirks.  Optional CWD overrides the working
+directory sent to `session/new' and `session/load' (a string or a function
+receiving the local directory) for remote SSH agents while keeping the
+local directory for process spawning and persistence.  MCP, FS, and
+TERMINAL control per-session HTTP MCP injection, scoped `fs/*', and
+scoped `terminal/*' support."
   (let* ((display-name (or name (capitalize (symbol-name agent))))
          (cmd (or command (intern (format "lispm-agents-%s-new" agent))))
          (adapter (or notification-adapter #'lispm-acp-adapters-normalize-raw-output))
          (config (list :name display-name :program program :args args
                        :transport transport :auth-method auth-method
                        :auth-params auth-params :notification-adapter adapter
-                       :mcp mcp :fs fs :terminal terminal)))
+                       :cwd cwd :mcp mcp :fs fs :terminal terminal)))
     (puthash agent config lispm-acp-agents--configs)
     (unless (fboundp cmd)
       (fset cmd
