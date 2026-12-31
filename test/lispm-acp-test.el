@@ -651,7 +651,16 @@
             (should (= (length a-replies) 1))
             (should (= (length b-replies) 1))
             (should (= (length c-replies) 1))
-            (should (eq (lispm-acp-agents-cancel-queued buf h-c) 'already-finished))))))))
+            (should (eq (lispm-acp-agents-cancel-queued buf h-c) 'already-finished))
+            ;; Process exit mid-turn retires the active handle as cancelled.
+            (setq ready t)
+            (let ((h-d (lispm-acp-agents-enqueue buf "mid-exit" #'ignore)))
+              (should (eq (lispm-acp-agents-cancel-queued buf h-d) 'already-started))
+              (cl-letf (((symbol-function 'lispm-acp-terminal-cleanup) #'ignore)
+                        ((symbol-function 'lispm-acp-ui-set-permission) #'ignore)
+                        ((symbol-function 'lispm-agents-context-release) #'ignore))
+                (lispm-acp-agents--on-exit buf 'stub-client "exited abnormally"))
+              (should (eq (lispm-acp-agents-cancel-queued buf h-d) 'already-cancelled)))))))))
 
 (provide 'lispm-acp-test)
 ;;; lispm-acp-test.el ends here

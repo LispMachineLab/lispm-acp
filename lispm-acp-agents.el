@@ -655,11 +655,19 @@ non-nil, call it with the agent's final reply text once the turn ends."
         (with-demoted-errors "lispm-acp-agents queued callback: %S"
           (funcall cb reason))))))
 
+(defun lispm-acp-agents--retire-active-handle (sess)
+  "Mark SESS's running prompt handle as `cancelled' and clear the slot."
+  (when-let* ((handle (lispm-acp-agents-session-active-handle sess)))
+    (setf (lispm-acp-agents-session-active-handle sess) nil)
+    (when (eq (lispm-acp-agents-prompt-handle-state handle) 'running)
+      (setf (lispm-acp-agents-prompt-handle-state handle) 'cancelled))))
+
 (defun lispm-acp-agents--cleanup-buffer ()
   "Stop the ACP client, terminals, timers, jobs, and context servers on kill."
   (let ((buf (current-buffer)))
     (when-let* ((sess lispm-acp-agents--session))
       (lispm-acp-agents--retire-pending-permissions buf sess "session closed")
+      (lispm-acp-agents--retire-active-handle sess)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue sess "ACP session buffer killed")
       (lispm-acp-terminal-cleanup (lispm-acp-agents-session-terminal-manager sess))
@@ -673,6 +681,7 @@ non-nil, call it with the agent's final reply text once the turn ends."
   (when (buffer-live-p buffer)
     (when-let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer)))
       (lispm-acp-agents--retire-pending-permissions buffer sess "process exited")
+      (lispm-acp-agents--retire-active-handle sess)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue
        sess (format "ACP process exited: %s" (string-trim event)))
