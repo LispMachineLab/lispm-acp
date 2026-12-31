@@ -554,7 +554,113 @@
               (should (equal (car calls) (list :op 'new :cwd dir)))))
         (when (buffer-live-p buf) (kill-buffer buf))
         (lispm-acp-store-clear)
-        (delete-directory dir t)))))
+        (delete-directory dir t))))
+
+  (ert-deftest lispm-acp-test-agents-retire-permissions-on-turn-end ()
+    "Pending permissions retire on normal and error turn completion without affecting later turns."
+    (dolist (err '(nil "cancelled"))
+      (with-temp-buffer
+        (let* ((buf (current-buffer))
+               (perm-a-outcomes nil)
+               (perm-b-outcomes nil)
+               (ui-perms nil)
+               (notes nil)
+               (sess (lispm-acp-agents-session--make :turn-count 1)))
+          (setq-local lispm-acp-agents--session sess)
+          (cl-letf (((symbol-function 'lispm-acp-ui-set-busy) #'ignore)
+                    ((symbol-function 'lispm-acp-ui-set-permission)
+                     (lambda (_b p) (push p ui-perms)))
+                    ((symbol-function 'lispm-acp-ui-push-note)
+                     (lambda (_b text &rest _) (push text notes)))
+                    ((symbol-function 'lispm-acp-agents--drain-queue) #'ignore)
+                    ((symbol-function 'lispm-emit-change) #'ignore))
+            ;; Turn A requests permission A and leaves it unanswered.
+            (lispm-acp-agents--handle-permission
+             buf nil
+             (list :toolCall (list :toolCallId "A" :title "run A")
+                   :options (list (list :optionId "allow" :kind "allow_once")))
+             (lambda (outcome) (push outcome perm-a-outcomes)))
+            (should (= (length (lispm-acp-agents-pending-permissions buf)) 1))
+            ;; Ending turn A retires A once with cancelled outcome and clears UI.
+            (lispm-acp-agents--finish-turn buf err)
+            (should (= (length (lispm-acp-agents-pending-permissions buf)) 0))
+            (should (equal perm-a-outcomes '(((outcome . "cancelled")))))
+            (should (null (car ui-perms)))
+            (should (cl-some (lambda (n) (string-match-p "Permission retired" n)) notes))
+            ;; Turn B requests permission B; delayed decision for A cannot touch B.
+            (lispm-acp-agents--handle-permission
+             buf nil
+             (list :toolCall (list :toolCallId "B" :title "run B")
+                   :options (list (list :optionId "allow-b" :kind "allow_once")))
+             (lambda (outcome) (push outcome perm-b-outcomes)))
+            (should-not (lispm-acp-agents-resolve-permission buf t nil "A"))
+            (should (= (length (lispm-acp-agents-pending-permissions buf)) 1))
+            (should (null perm-b-outcomes))
+            (should (= (length perm-a-outcomes) 1))
+            ;; Resolving B succeeds once.
+            (should (lispm-acp-agents-resolve-permission buf t nil "B"))
+            (should (= (length (lispm-acp-agents-pending-permissions buf)) 0))
+            (should (equal perm-b-outcomes
+                           '(((outcome . "selected") (optionId . "allow-b"))))))))))
+
+  (ert-deftest lispm-acp-test-agents-cancel-queued-by-handle ()
+    "Cancelling one queued prompt by handle skips it without affecting siblings."
+    (with-temp-buffer
+      (let* ((buf (current-buffer))
+             (ready t)
+             (sent nil)
+             (a-replies nil)
+             (b-replies nil)
+             (c-replies nil)
+             (sess (lispm-acp-agents-session--make :client 'stub-client)))
+        (setq-local lispm-acp-agents--session sess)
+        (cl-letf (((symbol-function 'lispm-acp-live-p) (lambda (_) t))
+                  ((symbol-function 'lispm-acp-ready-p) (lambda (_) ready))
+                  ((symbol-function 'lispm-acp-prompt)
+                   (lambda (_client text _on-ok _on-err _timeout)
+                     (setq ready nil)
+                     (push text sent)))
+                  ((symbol-function 'lispm-job-register) (lambda (&rest _) nil))
+                  ((symbol-function 'lispm-acp-ui-push-user) #'ignore)
+                  ((symbol-function 'lispm-acp-ui-set-busy) #'ignore)
+                  ((symbol-function 'lispm-acp-ui-push-note) #'ignore)
+                  ((symbol-function 'lispm-emit-change) #'ignore))
+          ;; Enqueue A (runs immediately), then identical queued prompts B and C.
+          (let* ((h-a (lispm-acp-agents-enqueue buf "prompt-A" (lambda (r) (push r a-replies))))
+                 (h-b (lispm-acp-agents-enqueue buf "same" (lambda (r) (push r b-replies))))
+                 (h-c (lispm-acp-agents-enqueue buf "same" (lambda (r) (push r c-replies)))))
+            (should (lispm-acp-agents-prompt-handle-p h-a))
+            (should (lispm-acp-agents-prompt-handle-p h-b))
+            (should (lispm-acp-agents-prompt-handle-p h-c))
+            (should (equal sent '("prompt-A")))
+            ;; Running prompt cannot be cancelled as queued.
+            (should (eq (lispm-acp-agents-cancel-queued buf h-a) 'already-started))
+            ;; Cancel B twice: first cancels once, second reports already-cancelled.
+            (should (eq (lispm-acp-agents-cancel-queued buf h-b "withdrawn") 'cancelled))
+            (should (eq (lispm-acp-agents-cancel-queued buf h-b "withdrawn") 'already-cancelled))
+            (should (equal b-replies '("withdrawn")))
+            ;; Finish A -> C runs next, B never reaches server.
+            (setq ready t)
+            (lispm-acp-agents--finish-turn buf nil)
+            (should (eq (lispm-acp-agents-cancel-queued buf h-a) 'already-finished))
+            (should (equal (reverse sent) '("prompt-A" "same")))
+            (should (eq (lispm-acp-agents-cancel-queued buf h-c) 'already-started))
+            ;; Finish C -> C completes cleanly.
+            (setq ready t)
+            (lispm-acp-agents--finish-turn buf nil)
+            (should (= (length a-replies) 1))
+            (should (= (length b-replies) 1))
+            (should (= (length c-replies) 1))
+            (should (eq (lispm-acp-agents-cancel-queued buf h-c) 'already-finished))
+            ;; Process exit mid-turn retires the active handle as cancelled.
+            (setq ready t)
+            (let ((h-d (lispm-acp-agents-enqueue buf "mid-exit" #'ignore)))
+              (should (eq (lispm-acp-agents-cancel-queued buf h-d) 'already-started))
+              (cl-letf (((symbol-function 'lispm-acp-terminal-cleanup) #'ignore)
+                        ((symbol-function 'lispm-acp-ui-set-permission) #'ignore)
+                        ((symbol-function 'lispm-agents-context-release) #'ignore))
+                (lispm-acp-agents--on-exit buf 'stub-client "exited abnormally"))
+              (should (eq (lispm-acp-agents-cancel-queued buf h-d) 'already-cancelled)))))))))
 
 (provide 'lispm-acp-test)
 ;;; lispm-acp-test.el ends here

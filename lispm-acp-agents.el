@@ -104,6 +104,13 @@ Each preset remains hidden until its binary is found on variable `exec-path'."
 
 ;;;; Session state
 
+(cl-defstruct (lispm-acp-agents-prompt-handle
+               (:constructor lispm-acp-agents-prompt-handle--make))
+  "Opaque handle tracking one delivered or queued ACP prompt."
+  id
+  buffer
+  (state 'queued))
+
 (cl-defstruct (lispm-acp-agents-session (:constructor lispm-acp-agents-session--make))
   "Buffer-local runtime state for one live ACP agent session."
   agent
@@ -113,6 +120,8 @@ Each preset remains hidden until its binary is found on variable `exec-path'."
   terminal-manager
   mcp-server
   (queue nil)
+  (next-prompt-id 0)
+  (active-handle nil)
   (reply-collector nil)
   (active-callback nil)
   (active-job nil)
@@ -244,6 +253,34 @@ Registered on `lispm-agents-status-functions'."
         `((outcome . "selected") (optionId . ,option-id))
       '((outcome . "cancelled")))))
 
+(defun lispm-acp-agents--settle-permission (entry outcome)
+  "Resolve permission ENTRY with OUTCOME at most once.
+Return non-nil when ENTRY transitioned from unsettled to settled."
+  (unless (plist-get entry :settled)
+    (plist-put entry :settled t)
+    (when-let* ((respond (plist-get entry :respond)))
+      (with-demoted-errors "lispm-acp-agents permission respond: %S"
+        (funcall respond outcome)))
+    t))
+
+(defun lispm-acp-agents--retire-pending-permissions (buffer sess &optional reason)
+  "Retire all outstanding permissions on SESS in BUFFER.
+Settle each unsettled callback once with ACP cancellation semantics,
+clear the active permission UI, and note REASON when provided."
+  (let ((pending (lispm-acp-agents-session-pending-permissions sess)))
+    (when pending
+      (setf (lispm-acp-agents-session-pending-permissions sess) nil)
+      (dolist (entry pending)
+        (lispm-acp-agents--settle-permission entry '((outcome . "cancelled")))
+        (lispm-acp-ui-push-note
+         buffer
+         (format "Permission retired (%s): %s"
+                 (or reason "turn ended")
+                 (or (plist-get entry :title) (plist-get entry :id) "request"))
+         'dim t))
+      (lispm-acp-ui-set-permission buffer nil)
+      t)))
+
 (defun lispm-acp-agents--handle-permission (buffer _client params respond)
   "Handle ACP `session/request_permission' PARAMS for BUFFER via RESPOND."
   (when (lispm-acp-agents-buffer-p buffer)
@@ -261,21 +298,32 @@ Registered on `lispm-agents-status-functions'."
                            :kind (plist-get tool-call :kind)
                            :raw-input (plist-get tool-call :rawInput)
                            :options options
-                           :respond respond)))
+                           :respond respond
+                           :turn (lispm-acp-agents-session-turn-count sess)
+                           :settled nil)))
           (setf (lispm-acp-agents-session-pending-permissions sess)
                 (append (lispm-acp-agents-session-pending-permissions sess) (list entry)))
           (lispm-acp-ui-set-permission
            buffer (car (lispm-acp-agents-session-pending-permissions sess)))
           (lispm-emit-change buffer '(status)))))))
 
-(defun lispm-acp-agents-resolve-permission (buffer allow-p &optional option-id)
-  "Resolve the oldest pending ACP permission request in BUFFER.
+(defun lispm-acp-agents-resolve-permission (buffer allow-p &optional option-id id)
+  "Resolve a pending ACP permission request in BUFFER.
 ALLOW-P approves when non-nil and rejects otherwise; explicit OPTION-ID
-overrides the selected ACP option id.  Return non-nil if a request existed."
+overrides the selected ACP option id.  When ID is non-nil, only resolve
+the pending permission with matching `:id' so a delayed decision cannot
+affect a newer turn's request.  Return non-nil if a request existed."
   (when (lispm-acp-agents-buffer-p buffer)
     (let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer))
-           (entry (pop (lispm-acp-agents-session-pending-permissions sess))))
+           (pending (lispm-acp-agents-session-pending-permissions sess))
+           (entry (if id
+                      (cl-find id pending
+                               :key (lambda (item) (plist-get item :id))
+                               :test #'equal)
+                    (car pending))))
       (when entry
+        (setf (lispm-acp-agents-session-pending-permissions sess)
+              (cl-remove entry pending :test #'eq :count 1))
         (let ((outcome (lispm-acp-agents--permission-outcome
                         (plist-get entry :options)
                         (or option-id allow-p))))
@@ -287,7 +335,7 @@ overrides the selected ACP option id.  Return non-nil if a request existed."
            (if allow-p 'dim 'warning) t)
           (lispm-acp-ui-set-permission
            buffer (car (lispm-acp-agents-session-pending-permissions sess)))
-          (funcall (plist-get entry :respond) outcome)
+          (lispm-acp-agents--settle-permission entry outcome)
           (lispm-emit-change buffer '(status))
           t)))))
 
@@ -361,11 +409,15 @@ overrides the selected ACP option id.  Return non-nil if a request existed."
     (setf (lispm-acp-agents-session-active-job sess) nil)
     (lispm-job-finish job)))
 
-(defun lispm-acp-agents--send-now (buffer sess text callback)
-  "Dispatch TEXT immediately on SESS in BUFFER and settle CALLBACK on finish."
+(defun lispm-acp-agents--send-now (buffer sess text callback &optional handle)
+  "Dispatch TEXT immediately on SESS in BUFFER and settle CALLBACK on finish.
+When HANDLE is non-nil, transition it to `running' and track it on SESS."
   (let ((client (lispm-acp-agents-session-client sess)))
     (lispm-acp-agents--finish-active-job sess)
-    (setf (lispm-acp-agents-session-reply-collector sess)
+    (when handle
+      (setf (lispm-acp-agents-prompt-handle-state handle) 'running))
+    (setf (lispm-acp-agents-session-active-handle sess) handle
+          (lispm-acp-agents-session-reply-collector sess)
           (lispm-chunk-collector-create lispm-acp-agents-max-reply-bytes)
           (lispm-acp-agents-session-active-callback sess) callback
           (lispm-acp-agents-session-pending-calls sess) nil
@@ -399,9 +451,15 @@ When ERROR-TEXT is non-nil, report it instead of streamed chunks."
            (collector (lispm-acp-agents-session-reply-collector sess))
            (reply (or error-text
                       (if collector (lispm-chunk-collector-string collector) "")))
-           (cb (lispm-acp-agents-session-active-callback sess)))
+           (cb (lispm-acp-agents-session-active-callback sess))
+           (handle (lispm-acp-agents-session-active-handle sess)))
       (lispm-acp-agents--finish-active-job sess)
-      (setf (lispm-acp-agents-session-reply-collector sess) nil
+      (lispm-acp-agents--retire-pending-permissions
+       buffer sess (if error-text "turn ended with error" "turn ended"))
+      (when (and handle (eq (lispm-acp-agents-prompt-handle-state handle) 'running))
+        (setf (lispm-acp-agents-prompt-handle-state handle) 'finished))
+      (setf (lispm-acp-agents-session-active-handle sess) nil
+            (lispm-acp-agents-session-reply-collector sess) nil
             (lispm-acp-agents-session-active-callback sess) nil
             (lispm-acp-agents-session-pending-calls sess) nil
             (lispm-acp-agents-session-turn-time sess) (float-time)
@@ -422,27 +480,71 @@ When ERROR-TEXT is non-nil, report it instead of streamed chunks."
       (when-let* ((next (pop (lispm-acp-agents-session-queue sess))))
         (lispm-acp-agents--send-now buffer sess
                                     (plist-get next :text)
-                                    (plist-get next :callback))))))
+                                    (plist-get next :callback)
+                                    (plist-get next :handle))))))
 
-(defun lispm-acp-agents-deliver (buffer text &optional callback)
-  "Deliver TEXT to the ACP agent in BUFFER.
-Send immediately if the ACP session is ready and return non-nil;
-otherwise enqueue in FIFO order and return nil.  When CALLBACK is
-non-nil, call it with the agent's final reply text once the turn ends."
+(defun lispm-acp-agents-enqueue (buffer text &optional callback)
+  "Deliver or enqueue TEXT to the ACP agent in BUFFER, returning a handle.
+Send immediately if the ACP session is ready; otherwise append to the
+FIFO queue.  When CALLBACK is non-nil, call it once with the final reply
+or cancellation text.  The returned `lispm-acp-agents-prompt-handle' can
+be passed to `lispm-acp-agents-cancel-queued' while queued."
   (unless (lispm-acp-agents-buffer-p buffer)
     (error "Not a live ACP agent buffer: %s" buffer))
   (let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer))
          (client (lispm-acp-agents-session-client sess)))
     (unless (lispm-acp-live-p client)
       (error "ACP session has ended"))
-    (if (lispm-acp-ready-p client)
-        (progn
-          (lispm-acp-agents--send-now buffer sess text callback)
-          t)
-      (setf (lispm-acp-agents-session-queue sess)
-            (append (lispm-acp-agents-session-queue sess)
-                    (list (list :text text :callback callback))))
-      nil)))
+    (let ((handle (lispm-acp-agents-prompt-handle--make
+                   :id (format "acp-prompt-%d"
+                               (cl-incf (lispm-acp-agents-session-next-prompt-id sess)))
+                   :buffer buffer
+                   :state 'queued)))
+      (if (lispm-acp-ready-p client)
+          (lispm-acp-agents--send-now buffer sess text callback handle)
+        (setf (lispm-acp-agents-session-queue sess)
+              (append (lispm-acp-agents-session-queue sess)
+                      (list (list :handle handle :text text :callback callback)))))
+      handle)))
+
+(defun lispm-acp-agents-cancel-queued (buffer handle &optional reason)
+  "Cancel one queued prompt identified by HANDLE in BUFFER.
+Return `cancelled' when HANDLE was waiting in the queue and removed,
+invoking its callback once with REASON (or a default cancellation
+message).  Otherwise leave the session untouched and report the handle's
+transition explicitly: `already-started', `already-finished',
+`already-cancelled', or `not-found'."
+  (if (not (and (lispm-acp-agents-buffer-p buffer)
+                (lispm-acp-agents-prompt-handle-p handle)
+                (eq (lispm-acp-agents-prompt-handle-buffer handle) buffer)))
+      'not-found
+    (let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer))
+           (queue (lispm-acp-agents-session-queue sess))
+           (entry (cl-find handle queue
+                           :key (lambda (item) (plist-get item :handle))
+                           :test #'eq)))
+      (if entry
+          (progn
+            (setf (lispm-acp-agents-session-queue sess)
+                  (cl-remove entry queue :test #'eq :count 1)
+                  (lispm-acp-agents-prompt-handle-state handle) 'cancelled)
+            (when-let* ((cb (plist-get entry :callback)))
+              (with-demoted-errors "lispm-acp-agents cancelled callback: %S"
+                (funcall cb (or reason "ACP queued prompt cancelled"))))
+            'cancelled)
+        (pcase (lispm-acp-agents-prompt-handle-state handle)
+          ('running 'already-started)
+          ('finished 'already-finished)
+          ('cancelled 'already-cancelled)
+          (_ 'not-found))))))
+
+(defun lispm-acp-agents-deliver (buffer text &optional callback)
+  "Deliver TEXT to the ACP agent in BUFFER.
+Send immediately if the ACP session is ready and return non-nil;
+otherwise enqueue in FIFO order and return nil.  When CALLBACK is
+non-nil, call it with the agent's final reply text once the turn ends."
+  (let ((handle (lispm-acp-agents-enqueue buffer text callback)))
+    (eq (lispm-acp-agents-prompt-handle-state handle) 'running)))
 
 (defun lispm-acp-agents-answer (buffer text callback)
   "Deliver TEXT to ACP BUFFER and invoke CALLBACK with its final reply."
@@ -547,28 +649,39 @@ non-nil, call it with the agent's final reply text once the turn ends."
   (let ((queued (lispm-acp-agents-session-queue sess)))
     (setf (lispm-acp-agents-session-queue sess) nil)
     (dolist (item queued)
+      (when-let* ((handle (plist-get item :handle)))
+        (setf (lispm-acp-agents-prompt-handle-state handle) 'cancelled))
       (when-let* ((cb (plist-get item :callback)))
         (with-demoted-errors "lispm-acp-agents queued callback: %S"
           (funcall cb reason))))))
 
+(defun lispm-acp-agents--retire-active-handle (sess)
+  "Mark SESS's running prompt handle as `cancelled' and clear the slot."
+  (when-let* ((handle (lispm-acp-agents-session-active-handle sess)))
+    (setf (lispm-acp-agents-session-active-handle sess) nil)
+    (when (eq (lispm-acp-agents-prompt-handle-state handle) 'running)
+      (setf (lispm-acp-agents-prompt-handle-state handle) 'cancelled))))
+
 (defun lispm-acp-agents--cleanup-buffer ()
   "Stop the ACP client, terminals, timers, jobs, and context servers on kill."
   (let ((buf (current-buffer)))
-    (lispm-acp-ui-cleanup buf)
     (when-let* ((sess lispm-acp-agents--session))
-      (setf (lispm-acp-agents-session-pending-permissions sess) nil)
+      (lispm-acp-agents--retire-pending-permissions buf sess "session closed")
+      (lispm-acp-agents--retire-active-handle sess)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue sess "ACP session buffer killed")
       (lispm-acp-terminal-cleanup (lispm-acp-agents-session-terminal-manager sess))
       (setq lispm-acp-agents--session nil)
       (lispm-acp-stop (lispm-acp-agents-session-client sess)))
+    (lispm-acp-ui-cleanup buf)
     (lispm-agents-context-release buf)))
 
 (defun lispm-acp-agents--on-exit (buffer _client event)
   "Handle ACP transport exit EVENT for BUFFER."
   (when (buffer-live-p buffer)
     (when-let* ((sess (buffer-local-value 'lispm-acp-agents--session buffer)))
-      (setf (lispm-acp-agents-session-pending-permissions sess) nil)
+      (lispm-acp-agents--retire-pending-permissions buffer sess "process exited")
+      (lispm-acp-agents--retire-active-handle sess)
       (lispm-acp-agents--finish-active-job sess)
       (lispm-acp-agents--fail-queue
        sess (format "ACP process exited: %s" (string-trim event)))
